@@ -69,3 +69,7 @@ vite.config.d.ts
 server/k8s/*.prod.yaml
 docs/HANDOFF.md
 android/app/google-services.json
+img/*
+
+deploy/compose/.env
+deploy/cumora-computer/.env
