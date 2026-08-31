@@ -12,6 +12,8 @@ FROM node:22-slim
 
 RUN apt-get update \
   && apt-get install -y --no-install-recommends git ca-certificates curl procps ripgrep \
+       # required by the BYOA secure-default sandbox (fail-closed since v0.10):
+       bubblewrap socat \
   && rm -rf /var/lib/apt/lists/*
 
 ARG CLAUDE_CODE_PKG=@anthropic-ai/claude-code@latest

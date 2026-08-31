@@ -109,12 +109,21 @@ services:
         condition: service_healthy
     # Talk to the server over the compose network; reach the HOST's Claude
     # proxy (127.0.0.1:7891 on your machine) via host.docker.internal.
-    command: ["--server", "http://server:5181"]
-    extra_hosts:
-      - "host.docker.internal:host-gateway"
+    command: ["--server", "http://localhost:5182"]
+    # Host networking: the host's proxy binds 127.0.0.1 only, so a bridge
+    # network + host-gateway cannot reach it. On the host network the daemon
+    # reaches the proxy at 127.0.0.1:7891 and the server via published :5182.
+    network_mode: host
+    # The BYOA secure-default sandbox (bubblewrap, fail-closed since v0.10)
+    # needs unprivileged user namespaces and a fully-visible /proc inside the
+    # container. Verified minimal set — no SYS_ADMIN / privileged needed.
+    security_opt:
+      - seccomp=unconfined
+      - apparmor=unconfined
+      - systempaths=unconfined
     environment:
       # Claude Code → host proxy. Set empty to disable the proxy entirely.
-      CLAUDE_PROXY: ${CLAUDE_PROXY-http://host.docker.internal:7891}
+      CLAUDE_PROXY: ${CLAUDE_PROXY-http://127.0.0.1:7891}
       # Codex engine (API mode). Reuses the platform key by default.
       OPENAI_API_KEY: ${OPENAI_API_KEY-}
     volumes:
@@ -125,6 +134,9 @@ services:
       # Host Claude Code subscription credentials (read/write for token refresh).
       - ${HOME}/.claude:/home/node/.claude
       - ${HOME}/.claude.json:/home/node/.claude.json
+      # Codex engine config: custom relay provider + bearer token, isolated
+      # from the host's ~/.codex. Gitignored (contains the API key).
+      - ./codex-home:/home/node/.codex
     restart: unless-stopped
 
 volumes:

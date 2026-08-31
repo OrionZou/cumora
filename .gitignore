@@ -73,3 +73,4 @@ img/*
 
 deploy/compose/.env
 deploy/cumora-computer/.env
+deploy/compose/codex-home/
