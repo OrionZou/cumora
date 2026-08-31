@@ -137,6 +137,9 @@ services:
       # Codex engine config: custom relay provider + bearer token, isolated
       # from the host's ~/.codex. Gitignored (contains the API key).
       - ./codex-home:/home/node/.codex
+      # Shared per-project workspaces: directory name = Cumora project name.
+      # Agents map the wake digest's `Project: <name>` to /projects/<name>/.
+      - ${CUMORA_PROJECTS_DIR:-${HOME}/repos/cumora-projects}:/projects
     restart: unless-stopped
 
 volumes:

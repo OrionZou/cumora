@@ -161,7 +161,8 @@ export class InProcRuntimeClient implements AgentRuntimeClient {
        convos AS (
          SELECT c.id, c.company_id,
                 c.title AS conversation_title, c.kind AS conversation_kind, c.topic AS conversation_topic,
-                c.project_id, pr.name AS project_name,
+                c.project_id, CASE WHEN COALESCE(pr.description, '') = '' THEN pr.name
+                     ELSE pr.name || ' — ' || LEFT(pr.description, 300) END AS project_name,
                 COALESCE(cr.last_read_at, '1970-01-01T00:00:00Z'::timestamptz) AS lr_at,
                 COALESCE(cr.last_read_message_id, '') AS lr_id,
                 c.members @> to_jsonb(ARRAY[$1::text]) AS current_member,
@@ -393,7 +394,8 @@ export class InProcRuntimeClient implements AgentRuntimeClient {
             m.created_at, m.attachment, m.quoted_message_id,
             c.company_id,
             c.title AS conversation_title, c.kind AS conversation_kind, c.topic AS conversation_topic,
-            pr.name AS project_name,
+            CASE WHEN COALESCE(pr.description, '') = '' THEN pr.name
+                     ELSE pr.name || ' — ' || LEFT(pr.description, 300) END AS project_name,
             p.kind AS author_kind,
             COALESCE(p.name, m.author_id) AS author_name,
             COALESCE((SELECT last_read_at FROM last_reads lr WHERE lr.conversation_id = c.id),
