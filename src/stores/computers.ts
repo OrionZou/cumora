@@ -1,6 +1,7 @@
 import { create } from 'zustand'
 import { api, ws, type ApiComputer } from '@/api/client'
 import type { Computer, ComputerStatus } from '@/types'
+import { commitIfContextCurrent } from '@/stores/auth'
 
 interface ComputersState {
   byId: Record<string, Computer>
@@ -20,6 +21,8 @@ function fromApi(c: ApiComputer): Computer {
     kind: c.kind,
     status: c.status,
     availableEngines: c.available_engines ?? [],
+    detectedEngines: c.detected_engines ?? [],
+    enginesDetectedAt: c.engines_detected_at ?? null,
     lastSeenAt: c.last_seen_at ?? null,
     pairedAt: c.paired_at ?? null,
     daemonVersion: c.daemon_version ?? null,
@@ -31,10 +34,11 @@ function fromApi(c: ApiComputer): Computer {
 
 async function fetchInto(set: (partial: Partial<ComputersState>) => void): Promise<void> {
   try {
-    const list = await api.getComputers()
-    const byId: Record<string, Computer> = {}
-    for (const c of list) byId[c.id] = fromApi(c)
-    set({ byId, loaded: true })
+    await commitIfContextCurrent(() => api.getComputers(), (list) => {
+      const byId: Record<string, Computer> = {}
+      for (const c of list) byId[c.id] = fromApi(c)
+      set({ byId, loaded: true })
+    })
   } catch (err) {
     console.warn('[computers] fetch failed', err)
   }

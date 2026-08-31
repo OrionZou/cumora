@@ -10,6 +10,7 @@ import { DocumentLink } from '@/components/DocumentLink'
 import { ResizeHandle } from '@/components/ResizeHandle'
 import { Select } from '@/components/Select'
 import { useResizableWidth } from '@/lib/useResizableWidth'
+import { useT } from '@/lib/i18n'
 import { IBoard, IPlus, IAt, ITrash, IMore } from '@/components/icons'
 import { cn } from '@/lib/utils'
 import type { BoardCard, BoardCardComment, BoardColumn, Participant } from '@/types'
@@ -59,6 +60,7 @@ export function BoardsView() {
 /* ============== Sidebar ============== */
 
 function BoardsSidebar({ onResizeStart }: { onResizeStart: (e: React.MouseEvent) => void }) {
+  const t = useT()
   const list = useBoards((s) => s.list)
   const selectedId = useBoards((s) => s.selectedId)
   const selectBoard = useBoards((s) => s.selectBoard)
@@ -82,12 +84,13 @@ function BoardsSidebar({ onResizeStart }: { onResizeStart: (e: React.MouseEvent)
     <aside className="h-full overflow-y-auto border-r border-ink-100 bg-cloud/40 relative">
       <ResizeHandle onMouseDown={onResizeStart} />
       <div className="px-4 py-4 flex items-center justify-between">
-        <h2 className="text-lg font-semibold text-ink-900">Boards</h2>
+        <h2 className="text-lg font-semibold text-ink-900">{t('boards.title')}</h2>
         <button
+          type="button"
           onClick={() => setCreating(true)}
           className="w-7 h-7 rounded-md grid place-items-center text-ink-500 hover:bg-ink-50 hover:text-skype-deep"
-          title="New board"
-          aria-label="New board"
+          title={t('boards.newBoard')}
+          aria-label={t('boards.newBoard')}
         >
           <IPlus className="w-4 h-4" />
         </button>
@@ -103,8 +106,8 @@ function BoardsSidebar({ onResizeStart }: { onResizeStart: (e: React.MouseEvent)
               if (e.key === 'Escape') { setCreating(false); setDraft('') }
             }}
             onBlur={() => void submit()}
-            placeholder="Board title..."
-            className="w-full px-2.5 py-1.5 text-sm rounded-md border border-ink-200 bg-white focus:outline-none focus:border-skype"
+            placeholder={t('boards.boardTitlePlaceholder')}
+            className="w-full px-2.5 py-1.5 text-sm rounded-md border border-ink-200 bg-cloud text-ink-900 placeholder:text-ink-300 focus:outline-none focus:border-skype"
           />
         </div>
       )}
@@ -114,6 +117,7 @@ function BoardsSidebar({ onResizeStart }: { onResizeStart: (e: React.MouseEvent)
           return (
             <li key={b.id}>
               <button
+                type="button"
                 onClick={() => selectBoard(b.id)}
                 className={cn(
                   'w-full text-left px-4 py-2.5 flex items-center gap-2.5 transition-colors',
@@ -128,7 +132,7 @@ function BoardsSidebar({ onResizeStart }: { onResizeStart: (e: React.MouseEvent)
         })}
         {list.length === 0 && !creating && (
           <li className="px-4 py-3 text-xs text-ink-400">
-            No boards yet. Click + to start one.
+            {t('boards.emptyHint')}
           </li>
         )}
       </ul>
@@ -137,12 +141,13 @@ function BoardsSidebar({ onResizeStart }: { onResizeStart: (e: React.MouseEvent)
 }
 
 function EmptyBoardsState({ empty }: { empty: boolean }) {
+  const t = useT()
   return (
     <div className="h-full grid place-items-center text-ink-400">
       <div className="text-center">
         <IBoard className="w-12 h-12 mx-auto mb-3 opacity-50" />
         <p className="text-sm">
-          {empty ? 'Create your first board to get started.' : 'Pick a board to open it.'}
+          {empty ? t('boards.emptyCta') : t('boards.pickOne')}
         </p>
       </div>
     </div>
@@ -152,6 +157,7 @@ function EmptyBoardsState({ empty }: { empty: boolean }) {
 /* ============== Canvas (columns + cards) ============== */
 
 function BoardCanvas({ boardId }: { boardId: string }) {
+  const t = useT()
   const byId = useParticipants((s) => s.byId)
   const snap = useBoards((s) => s.snapshots[boardId])
   const loadingBoardId = useBoards((s) => s.loadingBoardId)
@@ -185,7 +191,7 @@ function BoardCanvas({ boardId }: { boardId: string }) {
   if (!snap) {
     return (
       <div className="h-full grid place-items-center text-ink-400 text-sm">
-        {loadingBoardId === boardId ? 'Loading…' : 'No data.'}
+        {loadingBoardId === boardId ? t('common.loading') : t('common.noData')}
       </div>
     )
   }
@@ -225,6 +231,7 @@ function BoardCanvas({ boardId }: { boardId: string }) {
             />
           ) : (
             <button
+              type="button"
               onClick={() => { setTitleDraft(snap.title); setEditingTitle(true) }}
               className="text-2xl font-semibold text-ink-900 hover:text-skype-deep text-left truncate"
             >
@@ -238,13 +245,14 @@ function BoardCanvas({ boardId }: { boardId: string }) {
           )}
         </div>
         <button
+          type="button"
           onClick={async () => {
-            if (!confirm(`Delete board "${snap.title}"? All columns and cards will be lost.`)) return
+            if (!confirm(t('boards.deleteBoardConfirm', { title: snap.title }))) return
             try { await deleteBoard(boardId) } catch (e) { console.warn('[boards] delete failed', e) }
           }}
           className="w-8 h-8 rounded-md grid place-items-center text-ink-400 hover:bg-coral-50 hover:text-coral-deep"
-          title="Delete board"
-          aria-label="Delete board"
+          title={t('boards.deleteBoard')}
+          aria-label={t('boards.deleteBoard')}
         >
           <ITrash className="w-4 h-4" />
         </button>
@@ -262,7 +270,7 @@ function BoardCanvas({ boardId }: { boardId: string }) {
             />
           ))}
           {addingCol ? (
-            <div className="w-72 flex-shrink-0 p-3 rounded-lg bg-cloud/60">
+            <div className="w-72 flex-shrink-0 p-3 rounded-lg bg-[var(--board-column)]">
               <input
                 autoFocus
                 value={colDraft}
@@ -272,16 +280,17 @@ function BoardCanvas({ boardId }: { boardId: string }) {
                   if (e.key === 'Escape') { setAddingCol(false); setColDraft('') }
                 }}
                 onBlur={() => void submitNewColumn()}
-                placeholder="Column title..."
-                className="w-full px-2.5 py-1.5 text-sm rounded-md border border-ink-200 bg-white focus:outline-none focus:border-skype"
+                placeholder={t('boards.columnTitlePlaceholder')}
+                className="w-full px-2.5 py-1.5 text-sm rounded-md border border-ink-200 bg-cloud focus:outline-none focus:border-skype"
               />
             </div>
           ) : (
             <button
+              type="button"
               onClick={() => setAddingCol(true)}
               className="w-72 flex-shrink-0 px-3 py-2.5 rounded-lg text-sm text-ink-500 border border-dashed border-ink-200 hover:bg-cloud/40 hover:text-ink-700 transition-colors text-left"
             >
-              + Add column
+              {t('boards.addColumn')}
             </button>
           )}
         </div>
@@ -305,6 +314,7 @@ function ColumnView({ boardId, column, cards, onOpenCard }: {
   boardId: string; column: BoardColumn; cards: BoardCard[]
   onOpenCard: (id: string) => void
 }) {
+  const t = useT()
   const addCard = useBoards((s) => s.addCard)
   const moveCardOptimistic = useBoards((s) => s.moveCardOptimistic)
   const renameColumn = useBoards((s) => s.renameColumn)
@@ -335,7 +345,7 @@ function ColumnView({ boardId, column, cards, onOpenCard }: {
   return (
     <div
       className={cn(
-        'w-72 flex-shrink-0 h-full flex flex-col rounded-lg bg-cloud/60 transition-colors',
+        'w-72 flex-shrink-0 h-full flex flex-col rounded-lg bg-[var(--board-column)] transition-colors',
         dragOver && 'ring-2 ring-skype/40 bg-skype/5',
       )}
       onDragOver={(e) => { e.preventDefault(); setDragOver(true) }}
@@ -362,10 +372,11 @@ function ColumnView({ boardId, column, cards, onOpenCard }: {
               if (e.key === 'Escape') setEditingTitle(false)
             }}
             onBlur={() => void submitTitle()}
-            className="flex-1 px-1.5 py-0.5 text-sm font-medium rounded-md border border-skype/50 bg-white focus:outline-none"
+            className="flex-1 px-1.5 py-0.5 text-sm font-medium rounded-md border border-skype/50 bg-cloud focus:outline-none"
           />
         ) : (
           <button
+            type="button"
             onClick={() => { setTitleDraft(column.title); setEditingTitle(true) }}
             className="text-sm font-medium text-ink-700 hover:text-skype-deep flex-1 text-left truncate"
           >
@@ -374,13 +385,14 @@ function ColumnView({ boardId, column, cards, onOpenCard }: {
         )}
         <span className="text-xs text-ink-400">{cards.length}</span>
         <button
+          type="button"
           onClick={async () => {
-            if (cards.length > 0 && !confirm(`Delete "${column.title}"? ${cards.length} card(s) will be lost.`)) return
+            if (cards.length > 0 && !confirm(t('boards.deleteColumnConfirm', { title: column.title, count: cards.length }))) return
             try { await deleteColumn(boardId, column.id) } catch (e) { console.warn('[boards] delete col failed', e) }
           }}
           className="w-5 h-5 rounded grid place-items-center text-ink-300 hover:text-coral-deep"
-          title="Delete column"
-          aria-label="Delete column"
+          title={t('boards.deleteColumn')}
+          aria-label={t('boards.deleteColumn')}
         >
           <IMore className="w-3.5 h-3.5" />
         </button>
@@ -397,18 +409,19 @@ function ColumnView({ boardId, column, cards, onOpenCard }: {
             onSubmit={() => void submit()}
             onEscape={() => { setAdding(false); setDraft('') }}
             onBlur={() => void submit()}
-            placeholder="Card title... (@mention anyone)"
+            placeholder={t('boards.cardTitlePlaceholder')}
             multiline
             submitOnEnter
             rows={2}
-            className="w-full px-2.5 py-2 text-sm rounded-md border border-ink-200 bg-white focus:outline-none focus:border-skype resize-none"
+            className="w-full px-2.5 py-2 text-sm rounded-md border border-ink-200 bg-cloud focus:outline-none focus:border-skype resize-none"
           />
         ) : (
           <button
+            type="button"
             onClick={() => setAdding(true)}
-            className="w-full text-left text-xs text-ink-400 px-2.5 py-1.5 rounded-md hover:bg-white hover:text-ink-600 transition-colors"
+            className="w-full text-left text-xs text-ink-400 px-2.5 py-1.5 rounded-md hover:bg-cloud hover:text-ink-600 transition-colors"
           >
-            + Add card
+            {t('boards.addCard')}
           </button>
         )}
       </div>
@@ -432,7 +445,7 @@ function CardTile({ card, onOpen }: { card: BoardCard; onOpen: () => void }) {
       }}
       onClick={onOpen}
       onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); onOpen() } }}
-      className="px-3 py-2.5 rounded-md bg-white border border-ink-100 shadow-soft text-left cursor-pointer hover:border-skype/40 transition-colors"
+      className="cursor-pointer rounded-md border border-[var(--board-card-border)] bg-[var(--board-card)] px-3 py-2.5 text-left shadow-[var(--board-card-shadow)] transition-colors hover:border-skype/40"
     >
       <div className="text-sm text-ink-800 leading-snug">
         <MentionedText text={card.title} byId={byId} />
@@ -738,7 +751,7 @@ function MentionInput(props: {
           onKeyDown={onKeyDown}
           onBlur={props.onBlur}
           className={cn(
-            'w-full px-3 py-2 text-sm rounded-md border border-ink-200 bg-white focus:outline-none focus:border-skype resize-y',
+            'w-full px-3 py-2 text-sm rounded-md border border-ink-200 bg-cloud focus:outline-none focus:border-skype resize-y',
             props.className,
           )}
         />
@@ -752,13 +765,13 @@ function MentionInput(props: {
           onKeyDown={onKeyDown}
           onBlur={props.onBlur}
           className={cn(
-            'w-full px-3 py-2 text-sm rounded-md border border-ink-200 bg-white focus:outline-none focus:border-skype',
+            'w-full px-3 py-2 text-sm rounded-md border border-ink-200 bg-cloud focus:outline-none focus:border-skype',
             props.className,
           )}
         />
       )}
       {open && matches.length > 0 && (
-        <div className="absolute left-0 right-0 top-full mt-1 max-h-56 overflow-y-auto rounded-md border border-ink-200 bg-white shadow-lg z-20">
+        <div className="absolute left-0 right-0 top-full mt-1 max-h-56 overflow-y-auto rounded-md border border-ink-200 bg-cloud shadow-lg z-20">
           {matches.map((p, i) => (
             <button
               key={p.id}
@@ -791,6 +804,7 @@ const EMPTY_COMMENTS: BoardCardComment[] = []
 function CardDetailModal({ boardId, card, columns, onClose }: {
   boardId: string; card: BoardCard; columns: BoardColumn[]; onClose: () => void
 }) {
+  const t = useT()
   const byId = useParticipants((s) => s.byId)
   const meId = useMe()
   const patchCard = useBoards((s) => s.patchCard)
@@ -848,7 +862,7 @@ function CardDetailModal({ boardId, card, columns, onClose }: {
   }
 
   return (
-    <div className="fixed inset-0 z-50 grid place-items-center bg-ink-900/40 p-6" onClick={onClose}>
+    <div className="fixed inset-0 z-50 grid place-items-center bg-[var(--modal-scrim)] p-6" onClick={onClose}>
       <div
         onClick={(e) => e.stopPropagation()}
         className="bg-cloud w-full max-w-2xl max-h-[85vh] rounded-xl shadow-xl flex flex-col"
@@ -859,30 +873,30 @@ function CardDetailModal({ boardId, card, columns, onClose }: {
               value={title}
               onChange={setTitle}
               onSubmit={() => void saveTitle()}
-              placeholder="Card title — @mention anyone"
-              className="-ml-2 w-full border-transparent bg-transparent px-2 py-1.5 text-[19px] font-semibold leading-7 text-ink-900 placeholder:text-ink-300 focus:border-skype/30 focus:bg-white focus:ring-2 focus:ring-skype/15"
+              placeholder={t('boards.cardTitleEditPlaceholder')}
+              className="-ml-2 w-full border-transparent bg-transparent px-2 py-1.5 text-[19px] font-semibold leading-7 text-ink-900 placeholder:text-ink-300 focus:border-skype/30 focus:bg-cloud focus:ring-2 focus:ring-skype/15"
             />
           </div>
           <button
             type="button"
             onClick={() => { void saveTitle().then(onClose) }}
             className="shrink-0 rounded-md px-2.5 py-1.5 text-sm text-ink-500 hover:bg-sky2-50 hover:text-skype-deep"
-          >Close</button>
+          >{t('common.close')}</button>
         </header>
 
         <div className="flex-1 overflow-y-auto px-5 py-4 space-y-5">
           <section className="grid grid-cols-2 gap-4">
             <div>
-              <div className="text-[11px] uppercase tracking-wide text-ink-400 mb-1">Column</div>
+              <div className="text-[11px] uppercase tracking-wide text-ink-400 mb-1">{t('boards.column')}</div>
               <Select
                 value={card.columnId}
                 onValueChange={(columnId) => void moveToColumn(columnId)}
                 options={columns.map((c) => ({ value: c.id, label: c.title }))}
-                ariaLabel="Column"
+                ariaLabel={t('boards.ariaColumn')}
               />
             </div>
             <div>
-              <div className="text-[11px] uppercase tracking-wide text-ink-400 mb-1">Assignee</div>
+              <div className="text-[11px] uppercase tracking-wide text-ink-400 mb-1">{t('boards.assignee')}</div>
               <AssigneePicker
                 value={card.assigneeId}
                 onChange={(id) => void setAssignee(id)}
@@ -892,12 +906,12 @@ function CardDetailModal({ boardId, card, columns, onClose }: {
           </section>
 
           <section>
-            <div className="text-[11px] uppercase tracking-wide text-ink-400 mb-1">Description</div>
+            <div className="text-[11px] uppercase tracking-wide text-ink-400 mb-1">{t('boards.description')}</div>
             <MentionInput
               value={description}
               onChange={setDescription}
               onSubmit={() => void saveDescription()}
-              placeholder="What's this card about? (@mention agents or humans — they'll see it)"
+              placeholder={t('boards.descPlaceholder')}
               multiline
               rows={4}
             />
@@ -908,15 +922,16 @@ function CardDetailModal({ boardId, card, columns, onClose }: {
             )}
             <div className="mt-1 flex justify-end">
               <button
+                type="button"
                 onClick={() => void saveDescription()}
                 className="text-xs text-ink-500 hover:text-skype-deep px-2 py-1"
-              >Save description</button>
+              >{t('boards.saveDescription')}</button>
             </div>
           </section>
 
           <section>
             <div className="text-[11px] uppercase tracking-wide text-ink-400 mb-1">
-              Comments {comments.length > 0 && <span className="text-ink-500">· {comments.length}</span>}
+              {t('boards.comments')}{comments.length > 0 && <span className="text-ink-500">· {comments.length}</span>}
             </div>
             <ul className="space-y-2">
               {comments.map((c) => {
@@ -937,7 +952,7 @@ function CardDetailModal({ boardId, card, columns, onClose }: {
                 )
               })}
               {comments.length === 0 && (
-                <li className="text-xs text-ink-400">No comments yet.</li>
+                <li className="text-xs text-ink-400">{t('boards.noCommentsYet')}</li>
               )}
             </ul>
             <div className="mt-3">
@@ -945,16 +960,17 @@ function CardDetailModal({ boardId, card, columns, onClose }: {
                 value={draftComment}
                 onChange={setDraftComment}
                 onSubmit={() => void postComment()}
-                placeholder="Comment… (⌘↵ to post · @mention to ping)"
+                placeholder={t('boards.commentPlaceholder')}
                 multiline
                 rows={2}
               />
               <div className="mt-1 flex justify-end gap-2">
                 <button
+                  type="button"
                   onClick={() => void postComment()}
                   disabled={!draftComment.trim() || posting}
                   className="px-3 py-1.5 text-sm rounded-md bg-skype text-white hover:bg-skype-deep disabled:opacity-40 disabled:hover:bg-skype"
-                >Post comment</button>
+                >{t('boards.postComment')}</button>
               </div>
             </div>
           </section>
@@ -962,15 +978,16 @@ function CardDetailModal({ boardId, card, columns, onClose }: {
 
         <footer className="px-5 py-3 border-t border-ink-100 flex items-center justify-between">
           <div className="text-[11px] text-ink-400">
-            Created {formatTime(card.createdAt)} · by {byId[card.createdBy]?.name ?? card.createdBy}
+            {t('boards.createdByAt', { time: formatTime(card.createdAt), author: byId[card.createdBy]?.name ?? card.createdBy })}
           </div>
           <button
+            type="button"
             onClick={async () => {
-              if (!confirm('Delete this card?')) return
+              if (!confirm(t('boards.deleteCardConfirm'))) return
               try { await deleteCard(boardId, card.id); onClose() } catch (e) { console.warn(e) }
             }}
             className="text-xs text-coral-deep hover:underline"
-          >Delete card</button>
+          >{t('boards.deleteCard')}</button>
         </footer>
       </div>
     </div>
@@ -980,6 +997,7 @@ function CardDetailModal({ boardId, card, columns, onClose }: {
 function AssigneePicker({ value, onChange, meId }: {
   value: string | null; onChange: (id: string | null) => void; meId: string | null
 }) {
+  const t = useT()
   const byId = useParticipants((s) => s.byId)
   const id = useId()
   const rootRef = useRef<HTMLDivElement>(null)
@@ -1000,14 +1018,14 @@ function AssigneePicker({ value, onChange, meId }: {
   )
   const selected = value ? everyone.find((p) => p.id === value) ?? null : null
   const options = useMemo(() => [
-    { id: null, label: 'Unassigned', meta: '', participant: null as Participant | null },
+    { id: null, label: t('boards.unassigned'), meta: '', participant: null as Participant | null },
     ...everyone.map((p) => ({
       id: p.id,
       label: p.name,
-      meta: p.kind === 'agent' ? 'agent' : (p.id === meId ? 'you' : 'human'),
+      meta: p.kind === 'agent' ? t('common.agent') : (p.id === meId ? t('common.you') : t('common.human')),
       participant: p,
     })),
-  ], [everyone, meId])
+  ], [everyone, meId, t])
   const filtered = useMemo(() => {
     const needle = query.trim().toLowerCase()
     if (!needle) return options
@@ -1050,19 +1068,19 @@ function AssigneePicker({ value, onChange, meId }: {
     inputRef.current?.blur()
   }
 
-  const displayValue = open ? query : (selected ? `${selected.name}${selected.kind === 'agent' ? ' · agent' : ''}` : 'Unassigned')
+  const displayValue = open ? query : (selected ? `${selected.name}${selected.kind === 'agent' ? ` · ${t('common.agent')}` : ''}` : t('boards.unassigned'))
 
   return (
     <div ref={rootRef} className="relative">
       <div
         className={cn(
           'group relative flex h-11 w-full items-center rounded-[14px] border border-ink-100 bg-cloud text-left text-[13px] font-semibold text-ink-900 outline-none transition',
-          'shadow-[0_1px_0_rgba(255,255,255,0.92)_inset,0_10px_24px_-24px_rgba(26,78,120,0.55)]',
+          'shadow-[var(--select-shadow)]',
           'hover:border-sky2-200 hover:bg-sky2-50/60',
-          open && 'border-sky2-300 bg-white ring-4 ring-sky2-100',
+          open && 'border-sky2-300 bg-cloud ring-4 ring-sky2-100',
         )}
         style={{
-          backgroundImage: 'linear-gradient(180deg, rgba(255,255,255,0.98), rgba(246,250,253,0.94))',
+          backgroundImage: 'var(--select-face)',
         }}
       >
         {!open && (
@@ -1081,7 +1099,7 @@ function AssigneePicker({ value, onChange, meId }: {
           aria-controls={`${id}-listbox`}
           aria-activedescendant={open && filtered[activeIndex] ? `${id}-option-${activeIndex}` : undefined}
           value={displayValue}
-          placeholder="Search assignees..."
+          placeholder={t('boards.searchAssignees')}
           onFocus={openMenu}
           onMouseDown={() => {
             if (!open) openMenu()
@@ -1123,8 +1141,8 @@ function AssigneePicker({ value, onChange, meId }: {
         {value && (
           <button
             type="button"
-            aria-label="Clear assignee"
-            title="Clear assignee"
+            aria-label={t('boards.clearAssignee')}
+            title={t('boards.clearAssignee')}
             onMouseDown={(event) => event.preventDefault()}
             onClick={() => onChange(null)}
             className="absolute right-[45px] grid h-7 w-7 place-items-center rounded-[9px] text-ink-300 transition hover:bg-sky2-50 hover:text-ink-600"
@@ -1134,12 +1152,12 @@ function AssigneePicker({ value, onChange, meId }: {
         )}
         <button
           type="button"
-          aria-label="Open assignee menu"
+          aria-label={t('boards.openAssigneeMenu')}
           onMouseDown={(event) => event.preventDefault()}
           onClick={() => openMenu()}
           className={cn(
             'absolute right-2 grid h-7 w-7 place-items-center rounded-[9px] border border-sky2-100 bg-sky2-50 text-skype-deep transition',
-            'group-hover:bg-white group-focus-within:bg-sky2-50',
+            'group-hover:bg-cloud group-focus-within:bg-sky2-50',
             open && 'border-sky2-200 bg-sky2-50',
           )}
         >
@@ -1152,7 +1170,7 @@ function AssigneePicker({ value, onChange, meId }: {
         <div
           id={`${id}-listbox`}
           role="listbox"
-          className="absolute left-0 right-0 top-full z-[70] mt-2 max-h-72 overflow-auto rounded-[16px] border border-sky2-100 bg-cloud p-2.5 shadow-[0_22px_55px_-24px_rgba(10,30,60,0.38),0_8px_18px_-12px_rgba(10,30,60,0.2),0_0_0_1px_rgba(255,255,255,0.72)_inset] animate-rise"
+          className="absolute left-0 right-0 top-full z-[70] mt-2 max-h-72 overflow-auto rounded-[16px] border border-[var(--select-menu-border)] bg-cloud p-2.5 shadow-[var(--select-menu-shadow)] animate-rise"
         >
           {filtered.map((option, idx) => {
             const active = idx === activeIndex
@@ -1190,7 +1208,7 @@ function AssigneePicker({ value, onChange, meId }: {
             )
           })}
           {filtered.length === 0 && (
-            <div className="px-3 py-3 text-[12.5px] font-semibold text-ink-400">No matching teammate.</div>
+            <div className="px-3 py-3 text-[12.5px] font-semibold text-ink-400">{t('boards.noMatchingTeammate')}</div>
           )}
         </div>
       )}

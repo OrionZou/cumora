@@ -1,7 +1,7 @@
 {
   "name": "cumora",
   "private": true,
-  "version": "0.1.64",
+  "version": "0.10.0",
   "type": "module",
   "main": "electron/main.cjs",
   "bin": {
@@ -30,6 +30,7 @@
     "server:typecheck": "tsc -p server/tsconfig.json --noEmit",
     "guard:big-brain": "node scripts/guard-big-brain.mjs",
     "guard:llm-tracked": "node scripts/guard-llm-tracked.mjs",
+    "guard:engine-registry": "node scripts/guard-engine-registry.mjs",
     "lint": "biome lint .",
     "lint:fix": "biome lint --write .",
     "test": "node --import tsx --test \"server/src/__tests__/**/*.test.ts\" \"workers/**/*.test.ts\"",
@@ -99,7 +100,7 @@
     "tailwind-merge": "^2.5.4",
     "tsx": "^4.21.0",
     "unist-util-visit": "^5.1.0",
-    "ws": "^8.20.0",
+    "ws": "^8.21.3",
     "y-protocols": "^1.0.7",
     "yjs": "^13.6.30",
     "zustand": "^5.0.1"

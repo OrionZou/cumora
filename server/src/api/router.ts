@@ -1,11 +1,19 @@
-import { Router, type Request, type Response, type NextFunction } from 'express'
-import { storage, UPLOAD_DIR, freshenAttachmentUrl, normalizeStorageKey, storageKeyFromPublicUrl } from '../storage.js'
+import { Router, json, type Request, type Response, type NextFunction } from 'express'
+import type { PoolClient } from 'pg'
+import {
+  storage, UPLOAD_DIR, freshenAttachmentUrl, normalizeStorageKey,
+  storageKeyFromPublicUrl, messageAttachmentStorageKey,
+} from '../storage.js'
 import { pool } from '../db/pool.js'
 import { CH_MESSAGE_NEW, CH_REACTIONS, CH_CONVO_UPDATED, CH_DOCS, CH_TYPING, CH_CALENDAR_EVENTS, publish } from '../redis.js'
 import { createPoll, castVote, closePoll, PollError } from '../polls.js'
 import { env } from '../env.js'
-import { startConvene, getActiveConvene } from '../agents/convene.js'
-import { getTriageEconomics } from '../agents/observability.js'
+import { publicBodyParserError } from '../body-parser-errors.js'
+import { startConvene } from '../agents/convene.js'
+import { ensureDirectConversation } from '../agents/private_chat.js'
+import { fetchImageBytes } from '../agents/image-fetcher.js'
+import { getTriageEconomics, getWakeEconomics } from '../agents/observability.js'
+import { resolveKanbanAssigneeChange, wakeKanbanAgents } from '../agents/kanban-wake.js'
 import { BUSY_STATUS_LEASE_MS } from '../status.js'
 import { notifyMessage, computeMessageRecipients } from '../push.js'
 import { randomUUID, randomBytes, createHash, timingSafeEqual } from 'node:crypto'
@@ -15,8 +23,8 @@ import {
 } from '../auth.js'
 import { joinAllHands, onboardStarterAgents, seedMemberDms } from '../onboardCompany.js'
 import {
-  type Provider, providerEnabled, createState, consumeState,
-  authorizeUrl, handleCallback, errorUrl, returnUrlAllowed,
+  type Provider, providerEnabled, createState, consumeState, isWebOAuthProvider, WEB_OAUTH_PROVIDERS,
+  authorizeUrl, handleCallback, errorUrl, publicSignInError, returnUrlAllowed,
 } from '../oauth.js'
 import { adminRouter } from './admin-router.js'
 import { isWaitlistEnabled } from '../admin.js'
@@ -27,7 +35,8 @@ import {
   ensureCloudComputer, issuePairingCode, pairComputer, announceComputerOnline,
   resolveDevice, mintAgentRuntimeToken, listAgentsForComputer,
   listComputers, revokeComputer, assignAgentToComputer, heartbeatComputer,
-  cloudComputerId, issueRepairCode,
+  cloudComputerId, issueRepairCode, requestEngineDetect, reportDetectedEngines,
+  setComputerDefaultEngine,
 } from '../agents/computer/registry.js'
 import { companyTier } from '../tier.js'
 import { createShippingRouter } from './shipping-router.js'
@@ -102,6 +111,21 @@ export const api = Router()
 // a logged-in user call `requireAuth(req)` which throws 401 otherwise.
 api.use(authMiddleware as never)
 
+// Ordinary API payloads do not contain file bytes. Keep their ceiling small
+// even for anonymous/public endpoints so an unauthenticated caller can never
+// make the server parse the former global 34MB JSON allowance. The one route
+// that legitimately carries base64 file data is excluded here and installs
+// its larger parser only after a valid user session has been established.
+const defaultJsonParser = json({ limit: '256kb' })
+const uploadJsonParser = json({ limit: '34mb' })
+api.use((req, res, next) => {
+  if (req.method === 'POST' && /^\/uploads\/?$/.test(req.path)) {
+    next()
+    return
+  }
+  defaultJsonParser(req, res, next)
+})
+
 class HttpError extends Error {
   constructor(public status: number, message: string) { super(message) }
 }
@@ -111,6 +135,19 @@ function requireAuth(req: Request & AuthedRequest): string {
   const id = req.authUserId
   if (!id) throw new HttpError(401, 'authentication required')
   return id
+}
+
+/** Reject the only large JSON route before its parser consumes any bytes. */
+function requireAuthBeforeLargeBody(
+  req: Request & AuthedRequest,
+  res: Response,
+  next: NextFunction,
+): void {
+  if (!req.authUserId) {
+    res.status(401).json({ error: 'authentication required' })
+    return
+  }
+  next()
 }
 
 /** Backwards-compat alias for older handlers. Same semantics as requireAuth.
@@ -329,6 +366,49 @@ async function requireConversationMember(
   return { userId, companyId, members: rows[0].members, kind: rows[0].kind }
 }
 
+/** Execute a conversation mutation at a linearizable authorization point.
+ * Lock order is always participant -> conversation, matching membership
+ * helpers. The conversation row is exclusive because every current caller
+ * mutates either it or state whose authorization derives from its members. */
+async function withLockedConversationMember<T>(args: {
+  userId: string
+  companyId: string
+  conversationId: string
+  work: (
+    client: PoolClient,
+    conversation: { members: string[]; kind: string; pinned: boolean },
+  ) => Promise<T>
+}): Promise<T> {
+  const client = await pool.connect()
+  try {
+    await client.query('BEGIN')
+    const actor = await client.query(
+      `SELECT id FROM participants
+        WHERE id = $1 AND company_id = $2
+          AND kind IN ('agent', 'human') AND departed_at IS NULL
+        FOR SHARE`,
+      [args.userId, args.companyId],
+    )
+    if (!actor.rowCount) throw new HttpError(404, 'not found')
+    const { rows } = await client.query<{ members: string[]; kind: string; pinned: boolean }>(
+      `SELECT members, kind, pinned FROM conversations
+        WHERE id = $1 AND company_id = $2
+          AND members @> to_jsonb(ARRAY[$3::text])
+        FOR UPDATE`,
+      [args.conversationId, args.companyId, args.userId],
+    )
+    if (!rows[0]) throw new HttpError(404, 'not found')
+    const result = await args.work(client, rows[0])
+    await client.query('COMMIT')
+    return result
+  } catch (error) {
+    await client.query('ROLLBACK').catch(() => {})
+    throw error
+  } finally {
+    client.release()
+  }
+}
+
 async function getDevtoolsState(req: Request & AuthedRequest): Promise<{
   userId: string
   companyId: string
@@ -383,6 +463,11 @@ function safe(handler: (req: Request & AuthedRequest, res: Response) => Promise<
 function errorHandler(err: unknown, _req: Request, res: Response, _next: NextFunction): void {
   if (err instanceof HttpError) {
     res.status(err.status).json({ error: err.message })
+    return
+  }
+  const parserError = publicBodyParserError(err)
+  if (parserError) {
+    res.status(parserError.status).json({ error: parserError.message })
     return
   }
   console.error('[api] 500', err)
@@ -471,7 +556,7 @@ api.post('/uploads/presign', async (req, res) => {
  * path AND the R2-mode fallback for tiny files where the round-trip cost
  * of presign isn't worth it.
  */
-api.post('/uploads', async (req, res) => {
+api.post('/uploads', requireAuthBeforeLargeBody, uploadJsonParser, async (req, res) => {
   // Auth + tenant gate. Without this, anyone on the open internet could push
   // 25MB blobs into our storage — a DoS + cost vector. Membership-only is
   // sufficient since attachments are a baseline chat feature.
@@ -646,9 +731,17 @@ api.get('/metrics', async (req, res) => {
  *  `?return=<url>` is the post-callback redirect target. Must startsWith
  *  one of CUMORA_AUTH_RETURN_ALLOWLIST entries; otherwise rejected so we
  *  can't be turned into an open redirect. Omit to use AUTH_DONE_URL. */
+/** Which browser sign-in providers this deployment actually has credentials
+ *  for. The sign-in screens use it to avoid offering a button that can only
+ *  503 — GitLab is opt-in (and points at whichever instance the operator
+ *  configured), so most deployments will not have it. */
+api.get('/auth/providers', safe(async (_req, res) => {
+  res.json({ providers: [...WEB_OAUTH_PROVIDERS].filter((p) => providerEnabled(p as Provider)) })
+}))
+
 api.get('/auth/start/:provider', safe(async (req, res) => {
   const provider = req.params.provider as Provider
-  if (provider !== 'google' && provider !== 'github') {
+  if (!isWebOAuthProvider(provider)) {
     res.status(404).json({ error: 'unknown provider' }); return
   }
   if (!providerEnabled(provider)) {
@@ -677,7 +770,7 @@ api.get('/auth/start/:provider', safe(async (req, res) => {
  *  On failure we 302 to the same target with `#error=...`. */
 api.get('/auth/callback/:provider', safe(async (req, res) => {
   const provider = req.params.provider as Provider
-  if (provider !== 'google' && provider !== 'github') {
+  if (!isWebOAuthProvider(provider)) {
     res.status(404).json({ error: 'unknown provider' }); return
   }
   const code = typeof req.query.code === 'string' ? req.query.code : ''
@@ -707,7 +800,13 @@ api.get('/auth/callback/:provider', safe(async (req, res) => {
     const msg = e instanceof Error ? e.message : String(e)
     console.warn(`[auth] ${provider} callback failed:`, msg)
     await audit({ kind: 'login_failed', ip, userAgent: ua, detail: { provider, error: msg } })
-    res.redirect(errorUrl(claimed?.returnUrl ?? null, msg.slice(0, 120)))
+    // The redirect carries only what we WROTE for the user to read. Everything
+    // else — a Postgres transaction error, a provider's raw token-endpoint
+    // body, a DNS failure — becomes a fixed code. The full text is already on
+    // the line above and in the audit row, so nothing is lost for diagnosis;
+    // what changes is that it stops being rendered on the sign-in screen and
+    // parked in the browser's address bar and history (#102).
+    res.redirect(errorUrl(claimed?.returnUrl ?? null, publicSignInError(e).slice(0, 120)))
   }
 }))
 
@@ -718,11 +817,10 @@ api.get('/auth/callback/:provider', safe(async (req, res) => {
 api.post('/auth/apple/native', safe(async (req, res) => {
   const { handleAppleNativeSignIn, WaitlistedError, SuspendedError } = await import('../oauth.js')
   const body = (req.body ?? {}) as {
-    identityToken?: unknown; email?: unknown; name?: unknown; inviteToken?: unknown
+    identityToken?: unknown; name?: unknown; inviteToken?: unknown
   }
   const identityToken = typeof body.identityToken === 'string' ? body.identityToken : ''
   if (!identityToken) { res.status(400).json({ error: 'identityToken required' }); return }
-  const fallbackEmail = typeof body.email === 'string' ? body.email : null
   const fallbackName = typeof body.name === 'string' ? body.name : null
   const inviteToken = typeof body.inviteToken === 'string' ? body.inviteToken : null
   const ip = req.socket.remoteAddress ?? null
@@ -730,7 +828,6 @@ api.post('/auth/apple/native', safe(async (req, res) => {
   try {
     const r = await handleAppleNativeSignIn({
       identityToken,
-      fallbackEmail,
       fallbackName,
       // Only our bundle id is accepted. If we later ship an Android
       // app or web SIWA fallback they'll get distinct audiences.
@@ -748,7 +845,9 @@ api.post('/auth/apple/native', safe(async (req, res) => {
     if (e instanceof SuspendedError) { res.status(403).json({ error: 'suspended', email: e.email, reason: e.reason }); return }
     const msg = e instanceof Error ? e.message : String(e)
     console.warn('[auth] apple native sign-in failed:', msg)
-    res.status(400).json({ error: msg })
+    // Same rule as the browser callback: the app shows this string to the
+    // user, so it must be one we wrote.
+    res.status(400).json({ error: publicSignInError(e) })
   }
 }))
 
@@ -1069,7 +1168,10 @@ api.post('/agents/:id/computer', safe(async (req, res) => {
     throw new HttpError(403, 'Free tier agents run on your own computer. Upgrade to Pro to use Cumora Cloud.')
   }
   const engine = typeof req.body?.engine === 'string' ? req.body.engine : undefined
-  const out = await assignAgentToComputer({ agentId: String(req.params.id), companyId, computerId, engine })
+  const inherit = req.body?.inherit === true
+  const out = await assignAgentToComputer({
+    agentId: String(req.params.id), companyId, computerId, engine, inherit: inherit || !engine,
+  })
   if (!out) throw new HttpError(400, 'invalid computer, agent, or engine for this company')
   res.json({ ok: true, ...out })
 }))
@@ -1083,6 +1185,7 @@ api.post('/computers/pair', safe(async (req, res) => {
   const engines = Array.isArray(req.body?.engines)
     ? (req.body.engines as unknown[]).filter((e): e is string => typeof e === 'string')
     : []
+  const detected = req.body?.detected
   const hostName = typeof req.body?.hostName === 'string' ? req.body.hostName : undefined
   const version = typeof req.body?.version === 'string' ? req.body.version : undefined
   const supervised = typeof req.body?.supervised === 'boolean' ? req.body.supervised : undefined
@@ -1090,7 +1193,7 @@ api.post('/computers/pair', safe(async (req, res) => {
   // its onboarding gate on that event and immediately reloads its roster, so the
   // starter team + "Everyone" group must already exist when it fires — otherwise
   // the user lands on an empty Conversations list that fills in a beat later.
-  const paired = await pairComputer({ code, hostName, engines, version, supervised, deferBroadcast: true })
+  const paired = await pairComputer({ code, hostName, engines, detected, version, supervised, deferBroadcast: true })
   if (!paired) throw new HttpError(400, 'invalid pairing token')
   // Free-tier BYOA onboarding on pair. The daemon sends the engines list with
   // the user's CHOSEN engine first (`cumora agent computer --pair … --engine X`),
@@ -1098,7 +1201,11 @@ api.post('/computers/pair', safe(async (req, res) => {
   // and any adopted agent are created with. Fall back to Claude if unreported.
   try {
     if ((await companyTier(paired.companyId)) === 'free') {
-      const engine = (engines[0] === 'claude' || engines[0] === 'codex' || engines[0] === 'grok') ? engines[0] : 'claude'
+      const engine = (
+        engines[0] === 'claude' || engines[0] === 'codex' || engines[0] === 'grok' ||
+        engines[0] === 'cursor' || engines[0] === 'opencode' || engines[0] === 'pi' ||
+        engines[0] === 'gemini'
+      ) ? engines[0] : 'claude'
       // Adopt only agents that are stranded on the managed Cumora Cloud (or
       // unassigned) onto the just-paired machine — earlier builds' boot backfill
       // wrongly seeded free starters on cloud, where free can't run them. Agents
@@ -1131,6 +1238,31 @@ api.post('/computers/pair', safe(async (req, res) => {
   res.json(paired)
 }))
 
+api.post('/computers/:id/detect', safe(async (req, res) => {
+  const { companyId } = await requireCompanyRole(req)
+  const ok = await requestEngineDetect({ computerId: String(req.params.id), companyId })
+  if (!ok) throw new HttpError(404, 'computer not found')
+  res.json({ ok: true })
+}))
+
+api.post('/computers/:id/default-engine', safe(async (req, res) => {
+  const { companyId } = await requireCompanyRole(req)
+  const engine = typeof req.body?.engine === 'string' ? req.body.engine : ''
+  const out = await setComputerDefaultEngine({ computerId: String(req.params.id), companyId, engine })
+  if (!out) throw new HttpError(400, 'engine is not installed on this computer')
+  res.json({ ok: true, ...out })
+}))
+
+api.post('/computers/me/engines', safe(async (req, res) => {
+  const { computerId } = await requireDevice(req)
+  const engines = Array.isArray(req.body?.engines)
+    ? (req.body.engines as unknown[]).filter((e): e is string => typeof e === 'string')
+    : []
+  const ok = await reportDetectedEngines({ computerId, engines, detected: req.body?.detected })
+  if (!ok) throw new HttpError(404, 'computer not found')
+  res.json({ ok: true })
+}))
+
 // Agents assigned to the calling computer (daemon discovery on boot).
 api.get('/computers/me/agents', safe(async (req, res) => {
   const { computerId } = await requireDevice(req)
@@ -1143,8 +1275,13 @@ api.post('/computers/heartbeat', safe(async (req, res) => {
   const { computerId } = await requireDevice(req)
   const version = typeof req.body?.version === 'string' ? req.body.version : undefined
   const supervised = typeof req.body?.supervised === 'boolean' ? req.body.supervised : undefined
-  await heartbeatComputer(computerId, version, supervised)
-  res.json({ ok: true })
+  // Engines the daemon can currently see on PATH. Optional: an older daemon
+  // sends none and its stored list is left exactly as it was.
+  const engines = Array.isArray(req.body?.engines)
+    ? (req.body.engines as unknown[]).filter((e): e is string => typeof e === 'string')
+    : undefined
+  const detectRequested = await heartbeatComputer(computerId, version, supervised, engines)
+  res.json({ ok: true, detectRequested })
 }))
 
 // Mint a per-agent runtime JWT for the calling computer (daemon refresh loop).
@@ -1757,25 +1894,25 @@ api.post('/conversations/:id/project', async (req, res) => {
   const projectId = req.body?.projectId === null ? null
                   : (typeof req.body?.projectId === 'string' ? req.body.projectId.trim() : undefined)
   if (projectId === undefined) { res.status(400).json({ error: 'projectId required (string or null to detach)' }); return }
-  const { rows } = await pool.query<{ members: string[] }>(
-    `SELECT members FROM conversations WHERE id = $1 AND company_id = $2`,
-    [id, tenant],
-  )
-  if (!rows[0]) { res.status(404).json({ error: 'not found' }); return }
-  if (!rows[0].members.includes(me)) {
-    res.status(403).json({ error: 'only members can change the project' }); return
-  }
-  if (projectId !== null) {
-    const { rows: pj } = await pool.query(
-      `SELECT 1 FROM projects WHERE id = $1 AND company_id = $2 LIMIT 1`,
-      [projectId, tenant],
-    )
-    if (!pj[0]) { res.status(400).json({ error: 'unknown project' }); return }
-  }
-  await pool.query(
-    `UPDATE conversations SET project_id = $2, updated_at = NOW() WHERE id = $1 AND company_id = $3`,
-    [id, projectId, tenant],
-  )
+  await withLockedConversationMember({
+    userId: me,
+    companyId: tenant,
+    conversationId: id,
+    work: async (client) => {
+      if (projectId !== null) {
+        const { rows: project } = await client.query(
+          `SELECT 1 FROM projects WHERE id = $1 AND company_id = $2 LIMIT 1`,
+          [projectId, tenant],
+        )
+        if (!project[0]) throw new HttpError(400, 'unknown project')
+      }
+      await client.query(
+        `UPDATE conversations SET project_id = $2, updated_at = NOW()
+          WHERE id = $1 AND company_id = $3`,
+        [id, projectId, tenant],
+      )
+    },
+  })
   res.json({ ok: true, projectId })
 })
 
@@ -1801,12 +1938,14 @@ api.get('/participants', async (req, res) => {
     email: string | null; companySlug: string | null
     departedAt: string | null
     computerId: string | null; engine: string | null; fastModel: string | null
+    engineInherit: boolean | null
   }>(
     `SELECT p.id, p.kind, p.name, p.role, p.initial,
             p.avatar_bg AS "avatarBg", p.avatar_url AS "avatarUrl",
             p.status, p.status_updated_at AS "statusUpdatedAt",
             p.bio, p.tools, p.system_prompt AS "systemPrompt", p.model,
             p.computer_id AS "computerId", p.engine, p.fast_model AS "fastModel",
+            p.engine_inherit AS "engineInherit",
             -- Email resolution differs by kind:
             --  - agents carry their own minted address on participants.email
             --  - humans don't have one there; surface their real auth email
@@ -2414,22 +2553,11 @@ api.post('/agents', async (req, res) => {
   // button on the agent card stays disabled because no direct exists.
   // Same idempotent shape as `POST /conversations/direct`.
   try {
-    await pool.query(
-      `INSERT INTO conversations (id, kind, title, subtitle, members, pinned, tag, company_id)
-       VALUES ($1, 'direct', $2, NULL, $3::jsonb, FALSE, NULL, $4)
-       ON CONFLICT (id) DO NOTHING`,
-      [`direct-${data.id}-${randomUUID().slice(0, 6)}`, data.name, JSON.stringify([me, data.id]), tenant],
-    )
-    // Counter row is required for sequence allocation on the first message.
-    await pool.query(
-      `INSERT INTO conversation_counters (conversation_id, next_sequence)
-       SELECT id, 1 FROM conversations
-       WHERE kind = 'direct' AND company_id = $2
-         AND members @> to_jsonb(ARRAY[$1::text]) AND members @> to_jsonb(ARRAY[$3::text])
-         AND jsonb_array_length(members) = 2
-       ON CONFLICT (conversation_id) DO NOTHING`,
-      [me, tenant, data.id],
-    )
+    await ensureDirectConversation({
+      companyId: tenant,
+      firstId: me,
+      secondId: data.id,
+    })
   } catch (e) {
     console.warn('[agents] auto-create direct convo failed', e)
   }
@@ -2627,8 +2755,12 @@ export async function generateAndPersistAvatar(args: {
   if (b64) {
     imageBuf = Buffer.from(b64, 'base64')
   } else if (remoteUrl) {
-    const fetched = await fetch(remoteUrl)
-    imageBuf = Buffer.from(await fetched.arrayBuffer())
+    const fetched = await fetchImageBytes(remoteUrl, {
+      maxBytes: 20 * 1024 * 1024,
+      timeoutMs: 30_000,
+    })
+    if (!fetched.ok) throw new HttpError(502, `image API download failed (${fetched.reason})`)
+    imageBuf = fetched.buffer
   } else {
     throw new HttpError(502, 'image API returned no image')
   }
@@ -2790,33 +2922,44 @@ api.post('/conversations', async (req, res) => {
   if (!title) { res.status(400).json({ error: 'title required' }); return }
   if (members.length < 2) { res.status(400).json({ error: 'pick at least one teammate' }); return }
 
-  // Validate every member exists in this tenant.
-  const { rows: existing } = await pool.query<{ id: string }>(
-    `SELECT id FROM participants WHERE id = ANY($1::text[]) AND company_id = $2`,
-    [members, tenant],
-  )
-  const validIds = new Set(existing.map((r) => r.id))
-  const missing = members.filter((m) => !validIds.has(m))
-  if (missing.length > 0) {
-    res.status(400).json({ error: `unknown participant(s): ${missing.join(', ')}` }); return
-  }
-
-  // If a project was specified, validate it exists in this tenant.
-  if (projectId) {
-    const { rows: pj } = await pool.query(
-      `SELECT 1 FROM projects WHERE id = $1 AND company_id = $2 LIMIT 1`,
-      [projectId, tenant],
-    )
-    if (!pj[0]) { res.status(400).json({ error: 'unknown project' }); return }
-  }
-
   const id = `g-${randomUUID().slice(0, 8)}`
-  await pool.query(
-    `INSERT INTO conversations (id, kind, title, topic, members, pinned, tag, pulled_by, company_id, project_id)
-     VALUES ($1, 'group', $2, $3, $4::jsonb, FALSE, NULL, NULL, $5, $6)`,
-    [id, title, topic, JSON.stringify(members), tenant, projectId],
-  )
-  await pool.query(`INSERT INTO conversation_counters (conversation_id, next_sequence) VALUES ($1, 1)`, [id])
+  const client = await pool.connect()
+  try {
+    await client.query('BEGIN')
+    const participantIds = [...members].sort()
+    const { rows: active } = await client.query<{ id: string }>(
+      `SELECT id FROM participants
+        WHERE company_id = $1 AND id = ANY($2::text[])
+          AND kind IN ('agent', 'human') AND departed_at IS NULL
+        ORDER BY id FOR SHARE`,
+      [tenant, participantIds],
+    )
+    if (active.length !== participantIds.length) {
+      throw new HttpError(400, 'every member must be an active participant in this workspace')
+    }
+    if (projectId) {
+      const { rows: project } = await client.query(
+        `SELECT 1 FROM projects WHERE id = $1 AND company_id = $2 LIMIT 1`,
+        [projectId, tenant],
+      )
+      if (!project[0]) throw new HttpError(400, 'unknown project')
+    }
+    await client.query(
+      `INSERT INTO conversations (id, kind, title, topic, members, pinned, tag, pulled_by, company_id, project_id)
+       VALUES ($1, 'group', $2, $3, $4::jsonb, FALSE, NULL, NULL, $5, $6)`,
+      [id, title, topic, JSON.stringify(members), tenant, projectId],
+    )
+    await client.query(
+      `INSERT INTO conversation_counters (conversation_id, next_sequence) VALUES ($1, 1)`,
+      [id],
+    )
+    await client.query('COMMIT')
+  } catch (error) {
+    await client.query('ROLLBACK').catch(() => {})
+    throw error
+  } finally {
+    client.release()
+  }
   res.status(201).json({ id, members, projectId })
 })
 
@@ -2826,17 +2969,18 @@ api.post('/conversations/:id/topic', async (req, res) => {
   const { id } = req.params
   const raw = req.body?.topic
   const topic = raw === null || raw === '' ? null : (typeof raw === 'string' ? raw.trim().slice(0, 200) : null)
-  const { rows } = await pool.query<{ members: string[] }>(
-    `SELECT members FROM conversations WHERE id = $1 AND company_id = $2`, [id, tenant],
-  )
-  if (!rows[0]) { res.status(404).json({ error: 'not found' }); return }
-  if (!rows[0].members.includes(me)) {
-    res.status(403).json({ error: 'only members can change the topic' }); return
-  }
-  await pool.query(
-    `UPDATE conversations SET topic = $2, updated_at = NOW() WHERE id = $1 AND company_id = $3`,
-    [id, topic, tenant],
-  )
+  await withLockedConversationMember({
+    userId: me,
+    companyId: tenant,
+    conversationId: id,
+    work: async (client) => {
+      await client.query(
+        `UPDATE conversations SET topic = $2, updated_at = NOW()
+          WHERE id = $1 AND company_id = $3`,
+        [id, topic, tenant],
+      )
+    },
+  })
   await publish(CH_CONVO_UPDATED, {
     type: 'conversation.updated',
     conversationId: id,
@@ -2853,18 +2997,19 @@ api.post('/conversations/:id/title', async (req, res) => {
   const { id } = req.params
   const title = String(req.body?.title ?? '').trim().slice(0, 80)
   if (!title) { res.status(400).json({ error: 'title required' }); return }
-  const { rows } = await pool.query<{ members: string[]; kind: string }>(
-    `SELECT members, kind FROM conversations WHERE id = $1 AND company_id = $2`, [id, tenant],
-  )
-  if (!rows[0]) { res.status(404).json({ error: 'not found' }); return }
-  if (rows[0].kind !== 'group') { res.status(400).json({ error: 'only group chats can be renamed' }); return }
-  if (!rows[0].members.includes(me)) {
-    res.status(403).json({ error: 'only members can rename the group' }); return
-  }
-  await pool.query(
-    `UPDATE conversations SET title = $2, updated_at = NOW() WHERE id = $1 AND company_id = $3`,
-    [id, title, tenant],
-  )
+  await withLockedConversationMember({
+    userId: me,
+    companyId: tenant,
+    conversationId: id,
+    work: async (client, conversation) => {
+      if (conversation.kind !== 'group') throw new HttpError(400, 'only group chats can be renamed')
+      await client.query(
+        `UPDATE conversations SET title = $2, updated_at = NOW()
+          WHERE id = $1 AND company_id = $3`,
+        [id, title, tenant],
+      )
+    },
+  })
   await publish(CH_CONVO_UPDATED, {
     type: 'conversation.updated',
     conversationId: id,
@@ -2882,33 +3027,60 @@ api.post('/conversations/direct', async (req, res) => {
   const otherId = String(req.body?.otherId ?? '').trim()
   if (!otherId) { res.status(400).json({ error: 'otherId required' }); return }
   if (otherId === me) { res.status(400).json({ error: 'cannot DM yourself' }); return }
-  const { rows: pp } = await pool.query<{ id: string; kind: string }>(
-    `SELECT id, kind FROM participants WHERE id = $1 AND company_id = $2`, [otherId, tenant],
-  )
-  if (!pp[0]) { res.status(404).json({ error: 'unknown participant' }); return }
+  const participantIds = [me, otherId].sort()
+  const pairKey = JSON.stringify(participantIds)
+  const client = await pool.connect()
+  try {
+    await client.query('BEGIN')
+    const { rows: participants } = await client.query<{ id: string; kind: string; name: string }>(
+      `SELECT id, kind, name FROM participants
+        WHERE company_id = $1 AND id = ANY($2::text[])
+          AND kind IN ('agent', 'human') AND departed_at IS NULL
+        ORDER BY id FOR SHARE`,
+      [tenant, participantIds],
+    )
+    if (participants.length !== 2) throw new HttpError(404, 'unknown or inactive participant')
+    // JSON member pairs have no native unique constraint. A transaction-level
+    // advisory lock makes HTTP and agent direct-chat creation idempotent under
+    // concurrent first messages.
+    await client.query(
+      `SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2))`,
+      [tenant, pairKey],
+    )
+    const { rows: existing } = await client.query<{ id: string }>(
+      `SELECT id FROM conversations
+        WHERE kind = 'direct' AND company_id = $3
+          AND members @> to_jsonb(ARRAY[$1::text]) AND members @> to_jsonb(ARRAY[$2::text])
+          AND jsonb_array_length(members) = 2
+        ORDER BY updated_at DESC LIMIT 1
+        FOR UPDATE`,
+      [me, otherId, tenant],
+    )
+    if (existing[0]) {
+      await client.query('COMMIT')
+      res.json({ id: existing[0].id, created: false })
+      return
+    }
 
-  // Look for an existing direct chat with exactly these two members.
-  const { rows: existing } = await pool.query<{ id: string }>(
-    `SELECT id FROM conversations
-      WHERE kind = 'direct' AND company_id = $3
-        AND members @> to_jsonb(ARRAY[$1::text]) AND members @> to_jsonb(ARRAY[$2::text])
-        AND jsonb_array_length(members) = 2
-      ORDER BY updated_at DESC LIMIT 1`,
-    [me, otherId, tenant],
-  )
-  if (existing[0]) { res.json({ id: existing[0].id, created: false }); return }
-
-  const id = `direct-${otherId}-${randomUUID().slice(0, 6)}`
-  const { rows: title } = await pool.query<{ name: string }>(
-    `SELECT name FROM participants WHERE id = $1 AND company_id = $2`, [otherId, tenant],
-  )
-  await pool.query(
-    `INSERT INTO conversations (id, kind, title, subtitle, members, pinned, tag, company_id)
-     VALUES ($1, 'direct', $2, NULL, $3::jsonb, FALSE, $4, $5)`,
-    [id, title[0]?.name ?? otherId, JSON.stringify([me, otherId]), pp[0].kind === 'human' ? 'human' : null, tenant],
-  )
-  await pool.query(`INSERT INTO conversation_counters (conversation_id, next_sequence) VALUES ($1, 1)`, [id])
-  res.status(201).json({ id, created: true })
+    const id = `direct-${otherId}-${randomUUID().slice(0, 6)}`
+    const other = participants.find((participant) => participant.id === otherId)!
+    await client.query(
+      `INSERT INTO conversations (id, kind, title, subtitle, members, pinned, tag, company_id)
+       VALUES ($1, 'direct', $2, NULL, $3::jsonb, FALSE, $4, $5)`,
+      [id, other.name, JSON.stringify([me, otherId]), other.kind === 'human' ? 'human' : null, tenant],
+    )
+    await client.query(
+      `INSERT INTO conversation_counters (conversation_id, next_sequence) VALUES ($1, 1)`,
+      [id],
+    )
+    await client.query('COMMIT')
+    res.status(201).json({ id, created: true })
+  } catch (error) {
+    await client.query('ROLLBACK').catch(() => {})
+    throw error
+  } finally {
+    client.release()
+  }
 })
 
 /** Toggle (or set) the pinned state of a conversation. */
@@ -2917,17 +3089,22 @@ api.post('/conversations/:id/pin', async (req, res) => {
   // Pin state is column-level on conversations (shared across all viewers).
   // Without a membership gate, any tenant member could pin/unpin a private
   // DM they're not part of, mutating UI state for the real members.
-  const { companyId: tenant } = await requireConversationMember(req, id)
-  const { rows } = await pool.query<{ pinned: boolean }>(
-    `SELECT pinned FROM conversations WHERE id = $1 AND company_id = $2`, [id, tenant],
-  )
-  if (!rows[0]) { res.status(404).json({ error: 'not found' }); return }
+  const { userId: me, companyId: tenant } = await requireCompany(req)
   const requested = req.body?.pinned
-  const next = typeof requested === 'boolean' ? requested : !rows[0].pinned
-  await pool.query(
-    `UPDATE conversations SET pinned = $2, updated_at = NOW() WHERE id = $1 AND company_id = $3`,
-    [id, next, tenant],
-  )
+  const next = await withLockedConversationMember({
+    userId: me,
+    companyId: tenant,
+    conversationId: id,
+    work: async (client, conversation) => {
+      const value = typeof requested === 'boolean' ? requested : !conversation.pinned
+      await client.query(
+        `UPDATE conversations SET pinned = $2, updated_at = NOW()
+          WHERE id = $1 AND company_id = $3`,
+        [id, value, tenant],
+      )
+      return value
+    },
+  })
   res.json({ ok: true, pinned: next })
 })
 
@@ -2948,19 +3125,19 @@ api.post('/conversations/:id/pin', async (req, res) => {
 api.post('/conversations/:id/mute', async (req, res) => {
   const { userId: me, companyId: tenant } = await requireCompany(req)
   const { id } = req.params
-  // Validate the conversation belongs to this tenant + the caller is a
-  // member — same rule as every other per-convo mutation.
-  const { rows: convo } = await pool.query<{ members: string[] }>(
-    `SELECT members FROM conversations WHERE id = $1 AND company_id = $2`, [id, tenant],
-  )
-  if (!convo[0]) { res.status(404).json({ error: 'not found' }); return }
-  if (!convo[0].members.includes(me)) { res.status(403).json({ error: 'not a member' }); return }
   const mute = req.body?.mute !== false  // default to mute=true if omitted
   if (!mute) {
-    await pool.query(
-      `DELETE FROM conversation_mutes WHERE user_id = $1 AND conversation_id = $2`,
-      [me, id],
-    )
+    await withLockedConversationMember({
+      userId: me,
+      companyId: tenant,
+      conversationId: id,
+      work: async (client) => {
+        await client.query(
+          `DELETE FROM conversation_mutes WHERE user_id = $1 AND conversation_id = $2`,
+          [me, id],
+        )
+      },
+    })
     res.json({ ok: true, muted: false, mutedUntil: null })
     return
   }
@@ -2977,13 +3154,20 @@ api.post('/conversations/:id/mute', async (req, res) => {
     }
     until = parsed
   }
-  await pool.query(
-    `INSERT INTO conversation_mutes (user_id, conversation_id, muted_at, muted_until)
-     VALUES ($1, $2, NOW(), $3)
-     ON CONFLICT (user_id, conversation_id)
-     DO UPDATE SET muted_at = NOW(), muted_until = EXCLUDED.muted_until`,
-    [me, id, until],
-  )
+  await withLockedConversationMember({
+    userId: me,
+    companyId: tenant,
+    conversationId: id,
+    work: async (client) => {
+      await client.query(
+        `INSERT INTO conversation_mutes (user_id, conversation_id, muted_at, muted_until)
+         VALUES ($1, $2, NOW(), $3)
+         ON CONFLICT (user_id, conversation_id)
+         DO UPDATE SET muted_at = NOW(), muted_until = EXCLUDED.muted_until`,
+        [me, id, until],
+      )
+    },
+  })
   res.json({ ok: true, muted: true, mutedUntil: until ? until.toISOString() : null })
 })
 
@@ -3009,23 +3193,21 @@ api.post('/conversations/:id/members', async (req, res) => {
     `SELECT id FROM participants WHERE id = $1 AND company_id = $2`, [newMember, tenant],
   )
   if (!existing[0]) { res.status(400).json({ error: `unknown participant: ${newMember}` }); return }
-  const next = [...c.members, newMember]
-  await pool.query(
-    `UPDATE conversations SET members = $2::jsonb, updated_at = NOW() WHERE id = $1 AND company_id = $3`,
-    [id, JSON.stringify(next), tenant],
-  )
-  const { postMembershipSystemMessage } = await import('../agents/membership.js')
-  await postMembershipSystemMessage({
-    conversationId: id, companyId: tenant, actorId: me,
-    kind: 'joined', participantId: newMember,
+  const { addConversationMember } = await import('../agents/membership.js')
+  // Postgres edits the array. Splicing it here and writing the whole thing
+  // back loses a concurrent membership change, and the `joined` row below is
+  // posted either way — so the transcript would record a join that the
+  // members column does not agree with.
+  const mutation = await addConversationMember({
+    conversationId: id, memberId: newMember, actorId: me, companyId: tenant,
   })
-  res.json({ ok: true, members: next })
+  if (!mutation) { res.status(403).json({ error: 'membership changed; add cancelled' }); return }
+  res.json({ ok: true, members: mutation.members })
 })
 
 /** Leave a group conversation — removes the caller from members.
- *  Posts the `left` system row BEFORE the members mutation so the
- *  caller's mailbox surfaces this final row in their next wake (the
- *  inbox query filters by current `c.members @> [me]`). */
+ *  The authorization predicate is repeated in the mutation itself so a
+ *  concurrent revocation cannot leave this stale request authorized. */
 api.post('/conversations/:id/leave', async (req, res) => {
   const { userId: me, companyId: tenant } = await requireCompany(req)
   const { id } = req.params
@@ -3038,17 +3220,14 @@ api.post('/conversations/:id/leave', async (req, res) => {
     res.status(400).json({ error: 'cannot leave a direct conversation' }); return
   }
   if (!c.members.includes(me)) { res.status(409).json({ error: 'not a member' }); return }
-  const { postMembershipSystemMessage } = await import('../agents/membership.js')
-  await postMembershipSystemMessage({
-    conversationId: id, companyId: tenant, actorId: me,
-    kind: 'left', participantId: me,
+  const { removeConversationMember } = await import('../agents/membership.js')
+  const mutation = await removeConversationMember({
+    conversationId: id, memberId: me, actorId: me, companyId: tenant,
+    allowSoleMember: true,
+    kind: 'left',
   })
-  const next = c.members.filter((m) => m !== me)
-  await pool.query(
-    `UPDATE conversations SET members = $2::jsonb, updated_at = NOW() WHERE id = $1 AND company_id = $3`,
-    [id, JSON.stringify(next), tenant],
-  )
-  res.json({ ok: true, members: next })
+  if (!mutation) { res.status(409).json({ error: 'membership changed; leave cancelled' }); return }
+  res.json({ ok: true, members: mutation.members })
 })
 
 /** Human typing indicator. The client throttles emission to roughly one
@@ -3297,16 +3476,28 @@ api.post('/conversations/:id/messages', async (req, res) => {
   if (rawAttachment && typeof rawAttachment === 'object') {
     const a = rawAttachment as Record<string, unknown>
     if (typeof a.url === 'string' && typeof a.name === 'string') {
+      // URLs are display data and may be client-controlled or expired. Resolve
+      // the server-generated object key, then mint the URL ourselves so a chat
+      // attachment can never turn an agent wake into an arbitrary server fetch.
+      const key = messageAttachmentStorageKey(a)
+      if (!key) {
+        res.status(400).json({ error: 'attachment must reference Cumora storage' })
+        return
+      }
+      let url: string
+      try {
+        url = await storage.publicUrl(key)
+      } catch {
+        res.status(400).json({ error: 'attachment storage reference is invalid' })
+        return
+      }
       attachment = {
-        url: a.url,
-        name: a.name,
+        url,
+        name: a.name.trim().slice(0, 200),
         kind: (a.kind === 'pdf' || a.kind === 'file' || a.kind === 'fig' ? a.kind : 'img') as AttachmentPayload['kind'],
         mime: typeof a.mime === 'string' ? a.mime : undefined,
         size: typeof a.size === 'number' ? a.size : undefined,
-        // Preserve the storage `key` so we can later re-sign the URL on
-        // every read — without it, signed URLs would expire and break
-        // historical message bubbles after their TTL window.
-        key: typeof a.key === 'string' ? a.key : undefined,
+        key,
       }
     }
   }
@@ -3402,84 +3593,121 @@ api.post('/conversations/:id/messages', async (req, res) => {
     }
   }
 
-  // If the client asked to quote, prove that target message exists in THIS
-  // same conversation. Cross-convo quotes would leak content across rooms
-  // (the renderer inlines a summary regardless of who's in the target room),
-  // so we reject those at the boundary. Silently drop instead of 400 if the
-  // quoted id is unknown — most likely it was deleted between the user
-  // hitting reply and us receiving the request; better to send the body
-  // than fail the whole send.
   let quotedSummary: {
     id: string; authorId: string; authorName: string; kind: string;
     body: string; sequence: number
   } | null = null
   let resolvedQuotedId: string | null = null
-  if (quotedMessageId) {
-    const { rows: qr } = await pool.query<{
-      id: string; author_id: string; author_name: string; kind: string;
-      body: string; sequence: number
-    }>(
-      `SELECT m.id, m.author_id,
-              COALESCE(p.name, u.display_name, m.author_id) AS author_name,
-              m.kind, m.body, m.sequence
-         FROM messages m
-         LEFT JOIN participants p ON p.id = m.author_id AND p.company_id = $3
-         LEFT JOIN users u ON u.id = m.author_id
-        WHERE m.id = $1 AND m.conversation_id = $2`,
-      [quotedMessageId, id, tenant],
+  const proposedMessageId = `m-${randomUUID()}`
+  let persisted: { id: string; sequence: number } | undefined
+  let insertedNew = false
+  const client = await pool.connect()
+  try {
+    await client.query('BEGIN')
+    // Final write authorization is transactional. Locking the actor before
+    // the conversation matches membership mutation lock order, so a kick,
+    // offboard, or tenant move either happens before this write (and rejects
+    // it) or after the committed message — never between check and INSERT.
+    const actor = await client.query(
+      `SELECT id FROM participants
+        WHERE id = $1 AND company_id = $2
+          AND kind IN ('agent', 'human') AND departed_at IS NULL
+        FOR SHARE`,
+      [me, tenant],
     )
-    if (qr[0]) {
-      resolvedQuotedId = qr[0].id
-      quotedSummary = {
-        id: qr[0].id,
-        authorId: qr[0].author_id,
-        authorName: qr[0].author_name,
-        kind: qr[0].kind,
-        body: qr[0].body.slice(0, 240),
-        sequence: qr[0].sequence,
+    if (!actor.rowCount) throw new HttpError(403, 'participant is no longer active in this workspace')
+    const currentConversation = await client.query<{ kind: string }>(
+      `SELECT kind FROM conversations
+        WHERE id = $1 AND company_id = $2
+          AND members @> to_jsonb(ARRAY[$3::text])
+        FOR UPDATE`,
+      [id, tenant, me],
+    )
+    if (!currentConversation.rowCount) throw new HttpError(403, 'not a member of this conversation')
+    if (currentConversation.rows[0].kind === 'email') {
+      throw new HttpError(409, 'conversation changed; retry the email reply')
+    }
+
+    // Prove a quoted target belongs to this same authorized conversation.
+    // Unknown/deleted ids are dropped so the body can still be delivered.
+    if (quotedMessageId) {
+      const { rows: qr } = await client.query<{
+        id: string; author_id: string; author_name: string; kind: string;
+        body: string; sequence: number
+      }>(
+        `SELECT m.id, m.author_id,
+                COALESCE(p.name, u.display_name, m.author_id) AS author_name,
+                m.kind, m.body, m.sequence
+           FROM messages m
+           LEFT JOIN participants p ON p.id = m.author_id AND p.company_id = $3
+           LEFT JOIN users u ON u.id = m.author_id
+          WHERE m.id = $1 AND m.conversation_id = $2`,
+        [quotedMessageId, id, tenant],
+      )
+      if (qr[0]) {
+        resolvedQuotedId = qr[0].id
+        quotedSummary = {
+          id: qr[0].id,
+          authorId: qr[0].author_id,
+          authorName: qr[0].author_name,
+          kind: qr[0].kind,
+          body: qr[0].body.slice(0, 240),
+          sequence: qr[0].sequence,
+        }
       }
     }
+
+    // Retrying a message, or sending it twice at the same time, can leave a
+    // sequence gap. Gaps are safe because sequence is ordering-only.
+    const seqResult = await client.query<{ seq: number }>(
+      `INSERT INTO conversation_counters (conversation_id, next_sequence)
+       VALUES ($1, 2)
+       ON CONFLICT (conversation_id) DO UPDATE SET next_sequence = conversation_counters.next_sequence + 1
+       RETURNING next_sequence - 1 AS seq`,
+      [id],
+    )
+    const sequence = seqResult.rows[0]?.seq ?? 1
+    const inserted = await client.query<{ id: string; sequence: number }>(
+      `INSERT INTO messages
+         (id, conversation_id, author_id, kind, body, sequence, attachment, quoted_message_id, company_id, client_id)
+       VALUES ($1,$2,$3,'text',$4,$5,$6::jsonb,$7,$8,$9)
+       ON CONFLICT (conversation_id, author_id, client_id) WHERE client_id IS NOT NULL
+       DO NOTHING
+       RETURNING id, sequence`,
+      [proposedMessageId, id, me, body, sequence, attachment ? JSON.stringify(attachment) : null, resolvedQuotedId, tenant, clientId],
+    )
+    persisted = inserted.rows[0] ?? (clientId
+      ? (await client.query<{ id: string; sequence: number }>(
+          `SELECT id, sequence FROM messages
+            WHERE conversation_id = $1 AND author_id = $2 AND client_id = $3`,
+          [id, me, clientId],
+        )).rows[0]
+      : undefined)
+    if (!persisted) throw new Error('message insert returned no row')
+    insertedNew = Boolean(inserted.rows[0])
+    if (insertedNew) {
+      await client.query(
+        `UPDATE conversations SET updated_at = NOW() WHERE id = $1 AND company_id = $2`,
+        [id, tenant],
+      )
+    }
+    await client.query('COMMIT')
+  } catch (error) {
+    await client.query('ROLLBACK').catch(() => {})
+    throw error
+  } finally {
+    client.release()
   }
-
-  // Retrying a message, or sending it twice at the same time, can leave a gap
-  // in sequence numbers. They only sort messages, so gaps are safe.
-  const seqResult = await pool.query<{ seq: number }>(
-    `INSERT INTO conversation_counters (conversation_id, next_sequence)
-     VALUES ($1, 2)
-     ON CONFLICT (conversation_id) DO UPDATE SET next_sequence = conversation_counters.next_sequence + 1
-     RETURNING next_sequence - 1 AS seq`,
-    [id],
-  )
-  const sequence = seqResult.rows[0]?.seq ?? 1
-
-  const proposedMessageId = `m-${randomUUID()}`
-  const inserted = await pool.query<{ id: string; sequence: number }>(
-    `INSERT INTO messages
-       (id, conversation_id, author_id, kind, body, sequence, attachment, quoted_message_id, company_id, client_id)
-     VALUES ($1,$2,$3,'text',$4,$5,$6::jsonb,$7,$8,$9)
-     ON CONFLICT (conversation_id, author_id, client_id) WHERE client_id IS NOT NULL
-     DO NOTHING
-     RETURNING id, sequence`,
-    [proposedMessageId, id, me, body, sequence, attachment ? JSON.stringify(attachment) : null, resolvedQuotedId, tenant, clientId],
-  )
-  const persisted = inserted.rows[0] ?? (clientId
-    ? (await pool.query<{ id: string; sequence: number }>(
-        `SELECT id, sequence FROM messages
-          WHERE conversation_id = $1 AND author_id = $2 AND client_id = $3`,
-        [id, me, clientId],
-      )).rows[0]
-    : undefined)
   if (!persisted) throw new Error('message insert returned no row')
   const messageId = persisted.id
   const persistedSequence = persisted.sequence
   deliveryMessageId = messageId
-  if (!inserted.rows[0]) {
+  if (!insertedNew) {
     logDelivery('message.reused', { sequence: persistedSequence })
     res.status(202).json({ id: messageId, sequence: persistedSequence })
     return
   }
   logDelivery('message.committed', { sequence: persistedSequence })
-  await pool.query(`UPDATE conversations SET updated_at = NOW() WHERE id = $1`, [id])
 
   // Test-only fault injection: reproduce a connection disappearing after
   // persistence but before either HTTP or WebSocket acknowledgement.
@@ -3795,23 +4023,17 @@ api.post('/email/send', async (req, res) => {
       subject, memberIds: [...memberIds],
     })
     const fromLine = formatAddress(sender.email, sender.displayName)
-    const sendRes = await sendViaProvider({
-      from: fromLine,
-      to: toResolved.map((r) => formatAddress(r.addr, r.name)),
-      cc: ccResolved.length ? ccResolved.map((r) => formatAddress(r.addr, r.name)) : undefined,
-      subject, text: body, messageId,
-      attachments: resolvedAttachments.map((a) => ({
-        filename: a.filename, mimeType: a.mimeType, path: a.publicUrl,
-      })),
-    })
+    // Authorize and commit the durable outbound row before the network hop.
+    // persistEmailMessage pins the active participant and conversation
+    // membership, so a concurrent removal wins before any provider call.
     const persisted = await persistEmailMessage({
       conversationId: conv.conversationId,
       companyId: tenant,
       authorId: me,
       direction: 'out',
-      transportStatus: sendRes.ok ? 'sent' : 'failed',
-      transportError: sendRes.error,
-      smtpMessageId: sendRes.smtpMessageId ?? messageId,
+      transportStatus: 'sending',
+      transportError: null,
+      smtpMessageId: messageId,
       inReplyTo: null, references: [],
       subject,
       fromAddr: fromLine,
@@ -3822,6 +4044,32 @@ api.post('/email/send', async (req, res) => {
         filename: a.filename, mimeType: a.mimeType, sizeBytes: a.sizeBytes,
         storageKey: a.storageKey,
       })),
+    })
+    const sendRes = await sendViaProvider({
+      from: fromLine,
+      to: toResolved.map((r) => formatAddress(r.addr, r.name)),
+      cc: ccResolved.length ? ccResolved.map((r) => formatAddress(r.addr, r.name)) : undefined,
+      subject, text: body, messageId,
+      attachments: resolvedAttachments.map((a) => ({
+        filename: a.filename, mimeType: a.mimeType, path: a.publicUrl,
+      })),
+    })
+    const finalStatus = sendRes.ok ? 'sent' : 'failed'
+    await pool.query(
+      `UPDATE email_messages
+          SET transport_status = $1, transport_error = $2,
+              smtp_message_id = $3, next_retry_at = $4
+        WHERE message_id = $5 AND company_id = $6`,
+      [
+        finalStatus, sendRes.error, sendRes.smtpMessageId ?? messageId,
+        finalStatus === 'failed' ? new Date(Date.now() + 60_000) : null,
+        persisted.messageId, tenant,
+      ],
+    ).catch((error) => {
+      // The provider result is already irreversible. Preserve that response
+      // so a client does not retry and send a duplicate merely because the
+      // local status update had a transient failure.
+      console.warn(`[email/send] post-send status update failed for ${persisted.messageId}`, error)
     })
     res.status(sendRes.ok ? 200 : 502).json({
       messageId: persisted.messageId,
@@ -3972,6 +4220,26 @@ api.post('/email/reply/:messageId', async (req, res) => {
     const inReplyTo = o.smtp_message_id ? normalizeMessageId(o.smtp_message_id) : null
     const messageId = mintMessageId()
     const fromLine = formatAddress(sender.email, sender.displayName)
+    // WRITE-FIRST: this transaction is the final authorization boundary.
+    // A participant removed while this request is in flight cannot reach the
+    // external mail provider with stale conversation access.
+    const persisted = await persistEmailMessage({
+      conversationId: o.conversation_id,
+      companyId: tenant,
+      authorId: me,
+      direction: 'out',
+      transportStatus: 'sending',
+      transportError: null,
+      smtpMessageId: messageId,
+      inReplyTo, references: newReferences,
+      subject, fromAddr: fromLine,
+      toAddrs: replyTo, ccAddrs: ccCombined,
+      body,
+      attachments: resolvedAttachments.map((a) => ({
+        filename: a.filename, mimeType: a.mimeType, sizeBytes: a.sizeBytes,
+        storageKey: a.storageKey,
+      })),
+    })
     const sendRes = await sendViaProvider({
       from: fromLine, to: replyTo,
       cc: ccCombined.length ? ccCombined : undefined,
@@ -3983,22 +4251,19 @@ api.post('/email/reply/:messageId', async (req, res) => {
         filename: a.filename, mimeType: a.mimeType, path: a.publicUrl,
       })),
     })
-    const persisted = await persistEmailMessage({
-      conversationId: o.conversation_id,
-      companyId: tenant,
-      authorId: me,
-      direction: 'out',
-      transportStatus: sendRes.ok ? 'sent' : 'failed',
-      transportError: sendRes.error,
-      smtpMessageId: sendRes.smtpMessageId ?? messageId,
-      inReplyTo, references: newReferences,
-      subject, fromAddr: fromLine,
-      toAddrs: replyTo, ccAddrs: ccCombined,
-      body,
-      attachments: resolvedAttachments.map((a) => ({
-        filename: a.filename, mimeType: a.mimeType, sizeBytes: a.sizeBytes,
-        storageKey: a.storageKey,
-      })),
+    const finalStatus = sendRes.ok ? 'sent' : 'failed'
+    await pool.query(
+      `UPDATE email_messages
+          SET transport_status = $1, transport_error = $2,
+              smtp_message_id = $3, next_retry_at = $4
+        WHERE message_id = $5 AND company_id = $6`,
+      [
+        finalStatus, sendRes.error, sendRes.smtpMessageId ?? messageId,
+        finalStatus === 'failed' ? new Date(Date.now() + 60_000) : null,
+        persisted.messageId, tenant,
+      ],
+    ).catch((error) => {
+      console.warn(`[email/reply] post-send status update failed for ${persisted.messageId}`, error)
     })
     // Auto-ack — replying definitionally means I read the original.
     await pool.query(
@@ -4127,56 +4392,63 @@ api.post('/messages/:id/reactions', async (req, res) => {
   const emoji = String(req.body?.emoji ?? '').trim()
   if (!emoji) { res.status(400).json({ error: 'emoji required' }); return }
 
-  // Resolve conversation + author *and* enforce that the caller is in the
-  // conversation's members array. The previous query was tenant-only, which
-  // let any peer add reactions to private DMs they had no business reading.
-  // We pull `members` in the same round-trip so we don't need a follow-up
-  // SELECT just to gate.
-  const { rows: cv } = await pool.query<{
-    conversation_id: string; author_id: string; members: string[]
-  }>(
-    `SELECT m.conversation_id, m.author_id, c.members
+  const { rows: cv } = await pool.query<{ conversation_id: string }>(
+    `SELECT m.conversation_id
        FROM messages m
        JOIN conversations c ON c.id = m.conversation_id
       WHERE m.id = $1 AND c.company_id = $2 LIMIT 1`,
     [id, tenant],
   )
   if (!cv[0]) { res.status(404).json({ error: 'message not found' }); return }
-  if (!cv[0].members.includes(me)) {
-    // Stay opaque on permission denied (same 404 a cross-tenant message
-    // returns) so the response doesn't disclose existence.
-    res.status(404).json({ error: 'message not found' }); return
-  }
   const conversationId = cv[0].conversation_id
-  const messageAuthorId = cv[0].author_id
-
-  // Toggle
-  const existing = await pool.query<{ count: string }>(
-    `SELECT COUNT(*)::text AS count FROM message_reactions
-      WHERE message_id = $1 AND user_id = $2 AND emoji = $3`,
-    [id, me, emoji],
-  )
-  const wasRemoval = Number(existing.rows[0]?.count ?? '0') > 0
-  if (wasRemoval) {
-    await pool.query(
-      `DELETE FROM message_reactions WHERE message_id = $1 AND user_id = $2 AND emoji = $3`,
-      [id, me, emoji],
-    )
-  } else {
-    await pool.query(
-      `INSERT INTO message_reactions (message_id, user_id, emoji) VALUES ($1, $2, $3)
-       ON CONFLICT DO NOTHING`,
-      [id, me, emoji],
-    )
-  }
+  const mutation = await withLockedConversationMember({
+    userId: me,
+    companyId: tenant,
+    conversationId,
+    work: async (client) => {
+      const { rows: message } = await client.query<{ author_id: string }>(
+        `SELECT author_id FROM messages
+          WHERE id = $1 AND conversation_id = $2 AND company_id = $3`,
+        [id, conversationId, tenant],
+      )
+      if (!message[0]) throw new HttpError(404, 'message not found')
+      const existing = await client.query<{ count: string }>(
+        `SELECT COUNT(*)::text AS count FROM message_reactions
+          WHERE message_id = $1 AND user_id = $2 AND emoji = $3`,
+        [id, me, emoji],
+      )
+      const wasRemoval = Number(existing.rows[0]?.count ?? '0') > 0
+      if (wasRemoval) {
+        await client.query(
+          `DELETE FROM message_reactions WHERE message_id = $1 AND user_id = $2 AND emoji = $3`,
+          [id, me, emoji],
+        )
+      } else {
+        await client.query(
+          `INSERT INTO message_reactions (message_id, user_id, emoji) VALUES ($1, $2, $3)
+           ON CONFLICT DO NOTHING`,
+          [id, me, emoji],
+        )
+      }
+      const { rows: reactions } = await client.query<{ emoji: string; count: number; users: string[] }>(
+        `SELECT emoji,
+                COUNT(*)::int AS count,
+                array_agg(user_id ORDER BY user_id) AS users
+           FROM message_reactions WHERE message_id = $1
+           GROUP BY emoji ORDER BY count DESC, emoji ASC`,
+        [id],
+      )
+      return { wasRemoval, messageAuthorId: message[0].author_id, reactions }
+    },
+  })
 
   // Climate signal: a new reaction TO an agent's message bumps that
   // agent's affinity toward the reactor (they feel valued). Un-reacting
   // doesn't dock — the "I didn't mean it" path shouldn't be punitive.
-  if (!wasRemoval) {
+  if (!mutation.wasRemoval) {
     const { bumpClimate } = await import('../agents/climate.js')
     void bumpClimate({
-      agentId: messageAuthorId, aboutId: me,
+      agentId: mutation.messageAuthorId, aboutId: me,
       affinity: 0.05, trust: 0.02,
       note: `received ${emoji} from ${me}`,
     })
@@ -4186,24 +4458,17 @@ api.post('/messages/:id/reactions', async (req, res) => {
   // WS to every client in the tenant, and "is this mine" is per-recipient.
   // Renderer derives mine = users.includes(meId) — see fromApi /
   // applyEvent in src/stores/messages.ts.
-  const { rows: agg } = await pool.query<{ emoji: string; count: number; users: string[] }>(
-    `SELECT emoji,
-            COUNT(*)::int AS count,
-            array_agg(user_id ORDER BY user_id) AS users
-       FROM message_reactions WHERE message_id = $1
-       GROUP BY emoji ORDER BY count DESC, emoji ASC`,
-    [id],
-  )
-
   await publish(CH_REACTIONS, {
     type: 'message.reactions',
     conversationId,
     companyId: tenant,
     messageId: id,
-    reactions: agg,
+    reactions: mutation.reactions,
+  }).catch((error) => {
+    console.warn(`[reactions] durable reaction on ${id} committed but publish failed`, error)
   })
 
-  res.json({ reactions: agg })
+  res.json({ reactions: mutation.reactions })
 })
 
 /* ============== Peek (agent-only conversations) ==============
@@ -4484,45 +4749,64 @@ api.post('/conversations/:id/convene', async (req, res) => {
   // initiate. Without membership-gating, a peer could spin up convene
   // sessions on private DMs, both leaking the topic and triggering agent
   // activity in rooms they don't belong to.
-  const { userId: me } = await requireConversationMember(req, id)
+  const { userId: me, companyId: tenant } = await requireCompany(req)
   const topic = String(req.body?.topic ?? 'live work session')
-  const session = await startConvene({ conversationId: id, startedBy: me, topic })
+  const session = await startConvene({ conversationId: id, companyId: tenant, startedBy: me, topic })
   res.json(session)
 })
 
 api.get('/conversations/:id/convene', async (req, res) => {
-  // Reading the active session leaks its existence + topic — same membership
-  // bar as starting it.
-  await requireConversationMember(req, req.params.id)
-  const session = await getActiveConvene(req.params.id)
+  const { userId, companyId } = await requireCompany(req)
+  const session = await withLockedConversationMember({
+    userId,
+    companyId,
+    conversationId: req.params.id,
+    work: async (client) => {
+      const { rows } = await client.query(
+        `SELECT id, conversation_id, title, flair, started_by, started_at, ended_at, state
+           FROM convene_sessions
+          WHERE conversation_id = $1 AND company_id = $2 AND state = 'live'
+          ORDER BY started_at DESC LIMIT 1`,
+        [req.params.id, companyId],
+      )
+      return rows[0] ?? null
+    },
+  })
   res.json(session)
 })
 
 api.get('/convene/:sessionId/transcript', async (req, res) => {
   const { userId: me, companyId: tenant } = await requireCompany(req)
-  // Resolve the parent conversation + its members in a single round-trip so
-  // we can enforce membership without an extra SELECT. Tenant gate stays in
-  // the JOIN; the members check is the new bar.
-  const { rows: gate } = await pool.query<{ members: string[] }>(
-    `SELECT c.members
+  const { rows: scope } = await pool.query<{ conversation_id: string }>(
+    `SELECT s.conversation_id
        FROM convene_sessions s
        JOIN conversations c ON c.id = s.conversation_id
       WHERE s.id = $1 AND c.company_id = $2 LIMIT 1`,
     [req.params.sessionId, tenant],
   )
-  if (!gate[0]) { res.status(404).json({ error: 'not found' }); return }
-  if (!gate[0].members.includes(me)) {
-    // Opaque 404 — don't disclose that the session exists in a room the
-    // caller can't read.
-    res.status(404).json({ error: 'not found' }); return
-  }
-  const { rows } = await pool.query(
-    `SELECT id, session_id AS "sessionId", author_id AS "authorId", kind, body, sequence,
-            decision, created_at AS "createdAt"
-       FROM convene_transcript WHERE session_id = $1
-       ORDER BY sequence ASC`,
-    [req.params.sessionId],
-  )
+  if (!scope[0]) throw new HttpError(404, 'not found')
+  const rows = await withLockedConversationMember({
+    userId: me,
+    companyId: tenant,
+    conversationId: scope[0].conversation_id,
+    work: async (client) => {
+      const currentSession = await client.query(
+        `SELECT 1 FROM convene_sessions
+          WHERE id = $1 AND conversation_id = $2 AND company_id = $3`,
+        [req.params.sessionId, scope[0].conversation_id, tenant],
+      )
+      if (!currentSession.rowCount) throw new HttpError(404, 'not found')
+      const transcript = await client.query(
+        `SELECT id, session_id AS "sessionId", author_id AS "authorId", kind, body, sequence,
+                decision, created_at AS "createdAt"
+           FROM convene_transcript
+          WHERE session_id = $1 AND company_id = $2
+          ORDER BY sequence ASC`,
+        [req.params.sessionId, tenant],
+      )
+      return transcript.rows
+    },
+  })
   res.json(rows)
 })
 
@@ -4700,6 +4984,18 @@ api.get('/agents/observability/triage', async (req, res) => {
   const rawHours = Number(req.query.sinceHours ?? 24)
   const sinceHours = Math.max(1, Math.min(720, Number.isFinite(rawHours) ? rawHours : 24))
   res.json(await getTriageEconomics({ companyId: tenant, agentId, sinceHours }))
+})
+
+// How often does a wake produce nothing? A group message wakes every member and
+// most conclude it was not theirs — after the big brain has already been paid.
+// Split group vs direct, because a DM legitimately answers far more often and
+// averaging the two hides the number that matters.
+api.get('/agents/observability/wakes', async (req, res) => {
+  const { companyId: tenant } = await requireDevtools(req)
+  const agentId = typeof req.query.agentId === 'string' && req.query.agentId.trim() ? req.query.agentId.trim() : null
+  const rawHours = Number(req.query.sinceHours ?? 24)
+  const sinceHours = Math.max(1, Math.min(720, Number.isFinite(rawHours) ? rawHours : 24))
+  res.json(await getWakeEconomics({ companyId: tenant, agentId, sinceHours }))
 })
 
 // Universal LLM-spend ledger rollup by purpose × model × source. Answers the
@@ -4897,36 +5193,6 @@ async function publishBoardEvent(args: {
   })
 }
 
-/** For each id in `mentions` that resolves to an agent participant in
- *  this workspace (and isn't the actor themselves), wake their pod. The
- *  human side of the @-list is left alone — humans pick up mentions via
- *  the WS event + the Boards UI chip. Best-effort: a failed wake just
- *  logs and moves on; the agent's NEXT natural wake catches up. */
-async function wakeMentionedAgents(args: {
-  companyId: string
-  mentions: string[] | undefined
-  actorId: string
-}): Promise<void> {
-  if (!args.mentions || args.mentions.length === 0) return
-  const targets = args.mentions.filter((id) => id !== args.actorId)
-  if (targets.length === 0) return
-  const { rows } = await pool.query<{ id: string }>(
-    `SELECT id FROM participants
-      WHERE kind = 'agent'
-        AND company_id = $1
-        AND id = ANY($2::text[])
-        AND departed_at IS NULL`,
-    [args.companyId, targets],
-  )
-  if (rows.length === 0) return
-  const { wakeAgent } = await import('../agents/scheduler.js')
-  for (const r of rows) {
-    void wakeAgent(r.id, 'manual', null).catch((e) => {
-      console.warn(`[boards] wake ${r.id} failed`, e)
-    })
-  }
-}
-
 /** GET /boards — list every board in the active workspace. */
 api.get('/boards', async (req, res) => {
   const { companyId } = await requireCompany(req)
@@ -5041,11 +5307,14 @@ api.post('/boards', async (req, res) => {
       `INSERT INTO boards (id, company_id, title, description, created_by) VALUES ($1, $2, $3, $4, $5)`,
       [id, companyId, title, description, me],
     )
-    const seeds = ['Todo', 'Doing', 'Done']
+    // Seed the MEANING alongside the title — see board-columns.ts. Without it an
+    // agent asked to advance a card has to infer which column is "Doing" from
+    // its name, which is why claim could never move anything.
+    const seeds: Array<[string, string]> = [['Todo', 'todo'], ['Doing', 'doing'], ['Done', 'done']]
     for (let i = 0; i < seeds.length; i++) {
       await client.query(
-        `INSERT INTO board_columns (id, board_id, title, position) VALUES ($1, $2, $3, $4)`,
-        [`col-${randomUUID().slice(0, 12)}`, id, seeds[i], (i + 1) * 1000],
+        `INSERT INTO board_columns (id, board_id, title, position, kind) VALUES ($1, $2, $3, $4, $5)`,
+        [`col-${randomUUID().slice(0, 12)}`, id, seeds[i][0], (i + 1) * 1000, seeds[i][1]],
       )
     }
     await client.query('COMMIT')
@@ -5075,9 +5344,9 @@ api.get('/boards/:id', async (req, res) => {
   )
   if (board.rows.length === 0) throw new HttpError(404, 'not found')
   const cols = await pool.query<{
-    id: string; title: string; position: number; created_at: string
+    id: string; title: string; position: number; kind: string | null; created_at: string
   }>(
-    `SELECT id, title, position, created_at
+    `SELECT id, title, position, kind, created_at
        FROM board_columns WHERE board_id = $1 ORDER BY position ASC`,
     [boardId],
   )
@@ -5248,11 +5517,17 @@ api.post('/boards/:id/cards', async (req, res) => {
   await publishBoardEvent({
     companyId, kind: 'card.created', boardId, cardId: id, columnId, mentions, actorId: me,
   })
-  void wakeMentionedAgents({ companyId, mentions, actorId: me })
+  void wakeKanbanAgents({
+    companyId, mentions, actorId: me,
+    card: { boardId, cardId: id, columnId, title, what: 'You were mentioned on a new board card' },
+  })
   // Assignment counts as a mention even without an @-token in prose:
   // when you `assignee_id = someone`, that someone should know about it.
   if (assigneeId && assigneeId !== me) {
-    void wakeMentionedAgents({ companyId, mentions: [assigneeId], actorId: me })
+    void wakeKanbanAgents({
+      companyId, mentions: [assigneeId], actorId: me,
+      card: { boardId, cardId: id, columnId, title, what: 'A board card was assigned to you' },
+    })
   }
   res.json({ id, position, mentions })
 })
@@ -5267,9 +5542,9 @@ api.patch('/boards/:bid/cards/:cid', async (req, res) => {
   // against the existing title/description and decide which broadcast kind
   // to publish (card.moved vs card.updated).
   const { rows: cur } = await pool.query<{
-    title: string; description: string | null; column_id: string
+    title: string; description: string | null; column_id: string; assignee_id: string | null
   }>(
-    `SELECT title, description, column_id FROM board_cards
+    `SELECT title, description, column_id, assignee_id FROM board_cards
       WHERE id = $1 AND board_id = $2 LIMIT 1`,
     [cardId, boardId],
   )
@@ -5278,7 +5553,9 @@ api.patch('/boards/:bid/cards/:cid', async (req, res) => {
   const params: unknown[] = []
   let nextTitle = cur[0].title
   let nextDesc = cur[0].description
+  let nextColumnId = cur[0].column_id
   let columnChanged = false
+  const assigneeChange = resolveKanbanAssigneeChange(cur[0].assignee_id, req.body?.assigneeId)
   if (typeof req.body?.title === 'string') {
     nextTitle = req.body.title.trim().slice(0, 200)
     params.push(nextTitle); sets.push(`title = $${params.length}`)
@@ -5290,9 +5567,8 @@ api.patch('/boards/:bid/cards/:cid', async (req, res) => {
   if (typeof req.body?.position === 'number') {
     params.push(req.body.position); sets.push(`position = $${params.length}`)
   }
-  if (typeof req.body?.assigneeId === 'string' || req.body?.assigneeId === null) {
-    const a = req.body.assigneeId == null ? null : String(req.body.assigneeId).trim() || null
-    params.push(a); sets.push(`assignee_id = $${params.length}`)
+  if (assigneeChange.changed) {
+    params.push(assigneeChange.nextAssigneeId); sets.push(`assignee_id = $${params.length}`)
   }
   if (typeof req.body?.columnId === 'string') {
     const newCol = req.body.columnId.trim()
@@ -5303,6 +5579,7 @@ api.patch('/boards/:bid/cards/:cid', async (req, res) => {
       )
       if (colCheck.rows.length === 0) throw new HttpError(404, 'column not found')
       params.push(newCol); sets.push(`column_id = $${params.length}`)
+      nextColumnId = newCol
       columnChanged = true
     }
   }
@@ -5326,12 +5603,24 @@ api.patch('/boards/:bid/cards/:cid', async (req, res) => {
     kind: columnChanged ? 'card.moved' : 'card.updated',
     boardId, cardId, mentions, actorId: me,
   })
-  void wakeMentionedAgents({ companyId, mentions, actorId: me })
+  void wakeKanbanAgents({
+    companyId, mentions, actorId: me,
+    card: {
+      boardId, cardId, columnId: nextColumnId, title: nextTitle,
+      what: 'You were mentioned on a board card',
+    },
+  })
   // A re-assignment also wakes the new assignee.
-  if (typeof req.body?.assigneeId === 'string') {
-    const newAssignee = String(req.body.assigneeId).trim()
+  if (assigneeChange.changed) {
+    const newAssignee = assigneeChange.nextAssigneeId
     if (newAssignee && newAssignee !== me) {
-      void wakeMentionedAgents({ companyId, mentions: [newAssignee], actorId: me })
+      void wakeKanbanAgents({
+        companyId, mentions: [newAssignee], actorId: me,
+        card: {
+          boardId, cardId, columnId: nextColumnId, title: nextTitle,
+          what: 'A board card was assigned to you',
+        },
+      })
     }
   }
   res.json({ ok: true, mentions })
@@ -5385,8 +5674,8 @@ api.post('/boards/:bid/cards/:cid/comments', async (req, res) => {
   const { userId: me, companyId } = await requireBoardAccess(req, boardId)
   const body = String(req.body?.body ?? '').trim().slice(0, 8000)
   if (!body) throw new HttpError(400, 'body required')
-  const card = await pool.query(
-    `SELECT 1 FROM board_cards WHERE id = $1 AND board_id = $2 LIMIT 1`,
+  const card = await pool.query<{ title: string; column_id: string }>(
+    `SELECT title, column_id FROM board_cards WHERE id = $1 AND board_id = $2 LIMIT 1`,
     [cardId, boardId],
   )
   if (card.rows.length === 0) throw new HttpError(404, 'not found')
@@ -5402,7 +5691,13 @@ api.post('/boards/:bid/cards/:cid/comments', async (req, res) => {
   await publishBoardEvent({
     companyId, kind: 'comment.created', boardId, cardId, commentId: id, mentions, actorId: me,
   })
-  void wakeMentionedAgents({ companyId, mentions, actorId: me })
+  void wakeKanbanAgents({
+    companyId, mentions, actorId: me,
+    card: {
+      boardId, cardId, columnId: card.rows[0].column_id, title: card.rows[0].title,
+      what: 'You were mentioned in a board card comment',
+    },
+  })
   res.json({ id, mentions })
 })
 

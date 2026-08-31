@@ -59,6 +59,16 @@ export const env = {
    */
   OPENAI_COMPACTION_MODEL: process.env.OPENAI_COMPACTION_MODEL ?? DEFAULT_SUPPORT_MODEL,
   /**
+   * Novita LLM API key. Optional — when unset, agents configured with a
+   * `novita/<model>` model id (see server/src/novita.ts) fall back to the
+   * legacy/sub2api client instead, so an unconfigured deployment doesn't
+   * break the run; the model just won't resolve to Novita as intended.
+   */
+  NOVITA_API_KEY: process.env.NOVITA_API_KEY ?? '',
+  /** Novita's OpenAI-compatible Chat Completions base. Override for a
+   *  self-hosted proxy or a pinned API version. */
+  NOVITA_BASE_URL: (process.env.NOVITA_BASE_URL ?? 'https://api.novita.ai/openai').replace(/\/+$/, ''),
+  /**
    * Webhook URL for process-level alerts (unhandledRejection /
    * uncaughtException). Currently expects a Discord-compatible
    * `{ content: "..." }` JSON payload. When unset, alerts are still
@@ -144,7 +154,7 @@ export const env = {
    *   GET  <hub>/search?q=<query>
    *     → [{ name, description, version?, author?, install_url }]
    *
-   *   GET  <hub>/skills/<name>   (also any explicit install_url)
+   *   GET  <hub>/skills/<name>
    *     → { name, description, version?, author?, files: [
    *           { path: 'SKILL.md', body: '...' },
    *           { path: 'scripts/foo.py', body: '...' },
@@ -261,6 +271,14 @@ export const env = {
   GOOGLE_CLIENT_SECRET: process.env.GOOGLE_CLIENT_SECRET ?? '',
   GITHUB_CLIENT_ID:     process.env.GITHUB_CLIENT_ID     ?? '',
   GITHUB_CLIENT_SECRET: process.env.GITHUB_CLIENT_SECRET ?? '',
+  GITLAB_CLIENT_ID:     process.env.GITLAB_CLIENT_ID     ?? '',
+  GITLAB_CLIENT_SECRET: process.env.GITLAB_CLIENT_SECRET ?? '',
+  /** Which GitLab to talk to. Defaults to gitlab.com; point it at a
+   *  self-managed instance (https://gitlab.example.com) to sign in against
+   *  that one instead. Whatever you set here is TRUSTED to attest its users'
+   *  email ownership — the same trust Google and GitHub get — because a
+   *  verified email is what lets sign-in link to an existing account. */
+  GITLAB_BASE_URL: (process.env.GITLAB_BASE_URL ?? 'https://gitlab.com').replace(/\/+$/, ''),
   /** Public origin this server is reachable at. Used to construct the
    *  per-provider redirect_uri that we hand to Google / GitHub at flow
    *  start. Defaults to http://localhost:5181 for local dev. In prod

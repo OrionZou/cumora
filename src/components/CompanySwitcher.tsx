@@ -12,9 +12,11 @@ import { useEffect, useRef, useState } from 'react'
 import { api } from '@/api/client'
 import { useApp } from '@/stores/app'
 import { useAuth } from '@/stores/auth'
+import { useT } from '@/lib/i18n'
 import { InvitePeopleModal } from './InvitePeopleModal'
 
 export function CompanySwitcher() {
+  const t = useT()
   const companies = useAuth((s) => s.companies)
   const activeId = useAuth((s) => s.activeCompanyId)
   const setActive = useAuth((s) => s.setActiveCompany)
@@ -68,6 +70,7 @@ export function CompanySwitcher() {
   return (
     <div className="relative" style={{ WebkitAppRegion: 'no-drag' } as React.CSSProperties}>
       <button
+        type="button"
         onClick={() => setOpen((v) => !v)}
         className="flex items-center gap-1.5 px-2 py-1 rounded-md text-[12px] font-medium text-ink-700 hover:bg-cloud transition"
         style={{ border: '1px solid var(--ink-100)', background: 'var(--paper)' }}
@@ -78,7 +81,7 @@ export function CompanySwitcher() {
         >
           {active ? active.name.charAt(0).toUpperCase() : '·'}
         </span>
-        <span className="max-w-[140px] truncate">{active?.name ?? 'no workspace'}</span>
+        <span className="max-w-[140px] truncate">{active?.name ?? t('company.noWorkspace')}</span>
         <span className="text-ink-300 text-[10px] leading-none">▾</span>
       </button>
 
@@ -93,10 +96,11 @@ export function CompanySwitcher() {
           }}
         >
           <div className="px-3 py-1 text-[10.5px] uppercase tracking-wide text-ink-300 font-display">
-            Switch workspace
+            {t('company.switchWorkspace')}
           </div>
           {companies.map((c) => (
             <button
+              type="button"
               key={c.id}
               onClick={() => switchCompany(c.id)}
               className="w-full px-3 py-1.5 flex items-center gap-2 text-left hover:bg-cloud transition"
@@ -119,6 +123,7 @@ export function CompanySwitcher() {
 
           {active && (active.role === 'owner' || active.role === 'admin') && (
             <button
+              type="button"
               onClick={() => { setInviteOpen(true); setOpen(false) }}
               className="w-full px-3 py-1.5 flex items-center gap-2 text-left hover:bg-cloud transition text-[12px] text-ink-700"
             >
@@ -126,7 +131,7 @@ export function CompanySwitcher() {
                 className="w-5 h-5 rounded grid place-items-center shrink-0 text-[11px]"
                 style={{ background: 'var(--sky-50)', color: 'var(--skype)' }}
               >+</span>
-              <span className="flex-1">Invite people to <b className="font-semibold">{active.name}</b></span>
+              <span className="flex-1">{t('company.invitePeoplePrefix')}<b className="font-semibold">{active.name}</b></span>
             </button>
           )}
 
@@ -137,31 +142,34 @@ export function CompanySwitcher() {
                 value={newName}
                 onChange={(e) => setNewName(e.target.value)}
                 onKeyDown={(e) => { if (e.key === 'Enter') void submitNew() }}
-                placeholder="Workspace name"
+                placeholder={t('company.workspaceNamePh')}
                 className="w-full px-2 py-1.5 text-[12.5px] rounded outline-none"
                 style={{ border: '1.5px solid var(--ink-100)', background: 'var(--paper)' }}
               />
               {err && <div className="text-[11px] text-coral-deep">{err}</div>}
               <div className="flex gap-1.5">
                 <button
+                  type="button"
                   onClick={() => void submitNew()}
                   disabled={!newName.trim() || busy}
                   className="flex-1 py-1.5 rounded text-[12px] font-semibold text-white disabled:opacity-50"
                   style={{ background: 'var(--skype)' }}
-                >{busy ? '…' : 'Create'}</button>
+                >{busy ? '…' : t('company.createBtn')}</button>
                 <button
+                  type="button"
                   onClick={() => { setCreating(false); setNewName(''); setErr(null) }}
                   className="px-3 py-1.5 rounded text-[12px] text-ink-500 hover:bg-cloud"
-                >Cancel</button>
+                >{t('common.cancel')}</button>
               </div>
             </div>
           ) : (
             <button
+              type="button"
               onClick={() => setCreating(true)}
               className="w-full px-3 py-1.5 flex items-center gap-2 text-left hover:bg-cloud transition text-[12px] text-ink-700"
             >
               <span className="w-5 h-5 rounded grid place-items-center text-ink-500 shrink-0" style={{ border: '1px dashed var(--ink-100)' }}>+</span>
-              Create new workspace
+              {t('company.createNew')}
             </button>
           )}
         </div>

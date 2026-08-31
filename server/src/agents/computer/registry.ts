@@ -4,7 +4,7 @@
  * A Computer is the host an agent runs on (see docs/BYOA.md). Cumora Cloud
  * is the built-in managed computer; the user pairs their own machines (a
  * Mac, a VPS) which run the `cumora agent computer` daemon and a local
- * engine (Claude Code / Codex).
+ * engine (Claude Code / Codex / Grok Build / Cursor Agent / OpenCode).
  *
  * This module owns the data-access + credential plumbing so the route
  * layer (api/router.ts) stays thin and this logic stays unit-testable:
@@ -14,13 +14,13 @@
  *   - per-agent runtime JWTs minted for a paired device (reuses
  *     runtime/jwt.ts — the same token a pod gets)
  */
-import { randomUUID, randomBytes, createHash } from 'node:crypto'
+import { createHash, randomBytes, randomUUID } from 'node:crypto'
 import { pool } from '../../db/pool.js'
-import { publish, CH_STATUS } from '../../redis.js'
+import { CH_STATUS, publish } from '../../redis.js'
 import { signAgentToken } from '../runtime/jwt.js'
 
 export type ComputerKind = 'cloud' | 'local' | 'vps'
-export type EngineId = 'managed' | 'claude' | 'codex' | 'grok'
+export type EngineId = 'managed' | 'claude' | 'codex' | 'grok' | 'cursor' | 'opencode' | 'pi' | 'gemini'
 export type ComputerStatus = 'online' | 'offline' | 'busy'
 
 /** How long a paired computer can go without a heartbeat before the sweep
@@ -33,7 +33,12 @@ export const COMPUTER_STALE_MS = 90_000
 async function broadcastComputerStatus(
   computerId: string, companyId: string, status: ComputerStatus,
 ): Promise<void> {
-  await publish(CH_STATUS, { type: 'computers.status', computerId, status, companyId })
+  await publish(CH_STATUS, { type: 'computers.status', computerId, status, companyId }).catch((error) => {
+    console.warn(
+      `[computer] durable ${computerId}=${status} update committed but publish failed`,
+      error,
+    )
+  })
 }
 
 /** Announce a just-paired computer as online. Split out from {@link pairComputer}
@@ -44,8 +49,122 @@ export async function announceComputerOnline(computerId: string, companyId: stri
   await broadcastComputerStatus(computerId, companyId, 'online')
 }
 
-/** Engines a paired (non-cloud) computer is allowed to advertise. */
-const PAIRABLE_ENGINES: ReadonlySet<string> = new Set(['claude', 'codex', 'grok'])
+/** Engines a paired (non-cloud) computer is allowed to advertise.
+ *
+ *  Spelled as a Record over the engine union rather than a Set literal so the
+ *  COMPILER is what notices a new engine, not a reviewer: adding an id to
+ *  EngineId makes this fail to compile until the id is classified here. A
+ *  plain `new Set([...])` accepted an incomplete list silently, and the engine
+ *  left out of it could be detected and shown but never actually paired. */
+const PAIRABLE: Record<Exclude<EngineId, 'managed'>, true> = {
+  claude: true, codex: true, grok: true, cursor: true, opencode: true, pi: true, gemini: true,
+}
+const PAIRABLE_ENGINES: ReadonlySet<string> = new Set<string>(Object.keys(PAIRABLE))
+
+/** Merge a fresh PATH detection into a computer's advertised engine list.
+ *
+ *  `available_engines[0]` is the computer's DEFAULT — pairComputer's comment
+ *  puts it plainly: "first = default", and it decides the engine for the starter
+ *  team and for any agent assigned without an explicit override. So a re-detect
+ *  must never reorder silently: if the current default is still installed it
+ *  stays first, and the rest follow detection order. Installing a new CLI adds
+ *  it to the tail; uninstalling one drops it.
+ *
+ *  Returns null when there is nothing to write — a fully-unknown detection or a
+ *  list identical to what is stored. An explicitly empty detection is valid:
+ *  the daemon only reports it after a successful scan, so it means the final
+ *  supported CLI was uninstalled and the stale inventory must be cleared.
+ *
+ *  Exported for tests. */
+export function mergeDetectedEngines(current: string[], detected: string[]): string[] | null {
+  const fresh = detected.filter((e) => PAIRABLE_ENGINES.has(e))
+  // Non-empty but entirely unknown means a newer daemon is naming only engines
+  // this server cannot run yet. Do not let that compatibility case wipe known
+  // state; [] itself remains a trustworthy, successful empty PATH scan.
+  if (detected.length > 0 && fresh.length === 0) return null
+  const seen = new Set<string>()
+  const next: string[] = []
+  const currentDefault = current[0]
+  // Keep the default pinned to the front while it is still installed.
+  if (currentDefault && fresh.includes(currentDefault)) { next.push(currentDefault); seen.add(currentDefault) }
+  for (const e of fresh) { if (!seen.has(e)) { next.push(e); seen.add(e) } }
+  const same = next.length === current.length && next.every((e, i) => e === current[i])
+  return same ? null : next
+}
+
+const ENGINE_BINS: Record<string, string> = {
+  claude: 'claude',
+  codex: 'codex',
+  grok: 'grok',
+  cursor: 'cursor-agent',
+  opencode: 'opencode',
+  pi: 'pi',
+  gemini: 'gemini',
+}
+
+/** Cached PATH snapshot from the daemon. The app reads this; it never probes. */
+export interface DetectedEngine {
+  id: string
+  bin: string
+  path: string | null
+  /** Version of this engine as installed on the reporting computer, the newest
+   *  one upstream, and how to update it there. Absent when reported by a daemon
+   *  older than the version probe, or when the probe could not read a version —
+   *  the app renders the path alone rather than guessing. */
+  version?: string | null
+  latest?: string | null
+  outdated?: boolean
+  updateCommand?: string | null
+}
+
+/** Trim a daemon-reported display string, or drop it. Control characters are
+ *  stripped so a version line can never smuggle newlines into the update
+ *  command the Me page offers the user to copy and run. */
+function displayString(value: unknown, max: number): string | null {
+  if (typeof value !== 'string') return null
+  const clean = value.replace(/[\u0000-\u001f\u007f]/g, ' ').trim()
+  return clean ? clean.slice(0, max) : null
+}
+
+function sanitizeVersionFields(rec: Record<string, unknown>): Partial<DetectedEngine> {
+  const version = displayString(rec.version, 64)
+  const latest = displayString(rec.latest, 64)
+  const updateCommand = displayString(rec.updateCommand, 200)
+  return {
+    version,
+    latest,
+    // Never take the daemon's word for it over data we can check ourselves: a
+    // stale `outdated: true` with both versions equal would nag forever.
+    outdated: rec.outdated === true && !!version && !!latest && version !== latest,
+    updateCommand,
+  }
+}
+
+/** An engine we know is advertised but have no PATH/version report for. */
+function unreportedEngine(id: string): DetectedEngine {
+  return {
+    id, bin: ENGINE_BINS[id] ?? id, path: null,
+    version: null, latest: null, outdated: false, updateCommand: null,
+  }
+}
+
+export function sanitizeDetectedEngines(raw: unknown, engineIds: string[]): DetectedEngine[] {
+  const allowed = engineIds.filter((id) => PAIRABLE_ENGINES.has(id))
+  if (!Array.isArray(raw)) return allowed.map(unreportedEngine)
+  const byId = new Map<string, DetectedEngine>()
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue
+    const rec = item as Record<string, unknown>
+    const id = typeof rec.id === 'string' ? rec.id : ''
+    if (!PAIRABLE_ENGINES.has(id) || !allowed.includes(id)) continue
+    const bin = typeof rec.bin === 'string' && rec.bin.trim() ? rec.bin.trim() : (ENGINE_BINS[id] ?? id)
+    const path = typeof rec.path === 'string' && rec.path.trim() ? rec.path.trim() : null
+    byId.set(id, { id, bin, path, ...sanitizeVersionFields(rec) })
+  }
+  // Every row carries the same keys, reported or not, so the app never has to
+  // distinguish "field absent" from "nothing installed to report".
+  return allowed.map((id) => byId.get(id) ?? unreportedEngine(id))
+}
 
 export interface ComputerRow {
   id: string
@@ -65,6 +184,9 @@ export interface ComputerRow {
    *  FALSE = a manually-run foreground command, NULL = cloud / an old daemon
    *  that doesn't report it. Drives run-mode-specific update instructions. */
   daemon_supervised: boolean | null
+  detected_engines: DetectedEngine[]
+  engines_detected_at: string | null
+  detect_requested_at: string | null
 }
 
 /** A computer plus the computed upgrade signal the app uses to show the banner. */
@@ -190,6 +312,8 @@ export async function pairComputer(args: {
   code: string
   hostName?: string
   engines?: string[]
+  /** Optional PATH snapshot from the daemon (bin + resolved path). */
+  detected?: unknown
   /** The daemon's running version, stored so the app can flag outdated daemons. */
   version?: string
   /** Whether the daemon runs supervised (service) vs. as a foreground command. */
@@ -201,29 +325,37 @@ export async function pairComputer(args: {
   deferBroadcast?: boolean
 }): Promise<{ computerId: string; companyId: string; deviceToken: string } | null> {
   const engines = (args.engines ?? []).filter((e) => PAIRABLE_ENGINES.has(e))
+  const detected = sanitizeDetectedEngines(args.detected, engines)
+  const detectedJson = JSON.stringify(detected)
   const version = typeof args.version === 'string' && args.version ? args.version.slice(0, 32) : null
   const supervised = typeof args.supervised === 'boolean' ? args.supervised : null
   const deviceToken = randomBytes(32).toString('base64url')
   const reportedName = (args.hostName ?? '').slice(0, 80)
   const name = reportedName || 'My computer'
 
-  const exact = await pool.query<{ id: string; company_id: string }>(
-    `SELECT id, company_id FROM computers
+  const exact = await pool.query<{ id: string; company_id: string; available_engines: string[] }>(
+    `SELECT id, company_id, available_engines FROM computers
       WHERE pair_token = $1 AND kind <> 'cloud' AND revoked_at IS NULL
       LIMIT 1`,
     [args.code],
   )
   if (exact.rows[0]) {
-    const { id, company_id: companyId } = exact.rows[0]
+    const { id, company_id: companyId, available_engines: currentEngines } = exact.rows[0]
+    // A reconnect is an inventory refresh, not a default-engine change. Keep
+    // the existing default first while it is still installed; if it vanished,
+    // mergeDetectedEngines naturally falls back to the daemon's scan order.
+    const orderedEngines = mergeDetectedEngines(currentEngines ?? [], engines) ?? (currentEngines ?? [])
+    const reconnectDetectedJson = JSON.stringify(sanitizeDetectedEngines(args.detected, orderedEngines))
     await pool.query(
       `UPDATE computers
           SET credential_hash = $1, available_engines = $2::jsonb,
               name = COALESCE(NULLIF($3, ''), name),
               daemon_version = COALESCE($5, daemon_version),
               daemon_supervised = COALESCE($6, daemon_supervised),
+              detected_engines = $7::jsonb, engines_detected_at = NOW(), detect_requested_at = NULL,
               status = 'online', last_seen_at = NOW(), paired_at = NOW()
         WHERE id = $4`,
-      [hashToken(deviceToken), JSON.stringify(engines), reportedName, id, version, supervised],
+      [hashToken(deviceToken), JSON.stringify(orderedEngines), reportedName, id, version, supervised, reconnectDetectedJson],
     )
     if (!args.deferBroadcast) await broadcastComputerStatus(id, companyId, 'online')
     return { computerId: id, companyId, deviceToken }
@@ -253,9 +385,10 @@ export async function pairComputer(args: {
           SET credential_hash = $1, available_engines = $2::jsonb,
               daemon_version = COALESCE($4, daemon_version),
               daemon_supervised = COALESCE($5, daemon_supervised),
+              detected_engines = $6::jsonb, engines_detected_at = NOW(), detect_requested_at = NULL,
               status = 'online', last_seen_at = NOW(), paired_at = NOW(), revoked_at = NULL
         WHERE id = $3`,
-      [hashToken(deviceToken), JSON.stringify(engines), id, version, supervised],
+      [hashToken(deviceToken), JSON.stringify(engines), id, version, supervised, detectedJson],
     )
     if (!args.deferBroadcast) await broadcastComputerStatus(id, companyId, 'online')
     return { computerId: id, companyId, deviceToken }
@@ -264,9 +397,9 @@ export async function pairComputer(args: {
   const computerId = `comp-${randomUUID().slice(0, 12)}`
   await pool.query(
     `INSERT INTO computers
-       (id, company_id, owner_user_id, name, kind, available_engines, status, credential_hash, paired_at, last_seen_at, daemon_version, daemon_supervised)
-     VALUES ($1, $2, $3, $4, 'local', $5::jsonb, 'online', $6, NOW(), NOW(), $7, $8)`,
-    [computerId, companyId, ownerUserId, name, JSON.stringify(engines), hashToken(deviceToken), version, supervised],
+       (id, company_id, owner_user_id, name, kind, available_engines, status, credential_hash, paired_at, last_seen_at, daemon_version, daemon_supervised, detected_engines, engines_detected_at)
+     VALUES ($1, $2, $3, $4, 'local', $5::jsonb, 'online', $6, NOW(), NOW(), $7, $8, $9::jsonb, NOW())`,
+    [computerId, companyId, ownerUserId, name, JSON.stringify(engines), hashToken(deviceToken), version, supervised, detectedJson],
   )
   if (!args.deferBroadcast) await broadcastComputerStatus(computerId, companyId, 'online')
   return { computerId, companyId, deviceToken }
@@ -275,23 +408,61 @@ export async function pairComputer(args: {
 /** Daemon liveness ping. Bumps last_seen_at + the reported version; flips
  *  offline→online and broadcasts only on the transition (so a steady heartbeat
  *  is quiet). The version lets the app flag outdated daemons. */
-export async function heartbeatComputer(computerId: string, version?: string, supervised?: boolean): Promise<void> {
+export async function heartbeatComputer(
+  computerId: string,
+  version?: string,
+  supervised?: boolean,
+  detectedEngines?: string[],
+): Promise<boolean> {
   const v = typeof version === 'string' && version ? version.slice(0, 32) : null
   const sup = typeof supervised === 'boolean' ? supervised : null
-  const bumped = await pool.query(
+  // Liveness is the primary heartbeat contract. Refreshing the optional PATH
+  // inventory must not run first: one transient read failure used to reject the
+  // whole request, so a healthy daemon could be swept offline even though its
+  // heartbeat reached the server.
+  const bumped = await pool.query<{ detect_requested_at: string | null }>(
     `UPDATE computers SET last_seen_at = NOW(), daemon_version = COALESCE($2, daemon_version),
             daemon_supervised = COALESCE($3, daemon_supervised)
-      WHERE id = $1 AND revoked_at IS NULL AND status = 'online' RETURNING 1`,
+      WHERE id = $1 AND revoked_at IS NULL AND status = 'online' RETURNING detect_requested_at`,
     [computerId, v, sup],
   )
-  if (bumped.rowCount) return // already online — quiet bump
-  const { rows } = await pool.query<{ company_id: string }>(
-    `UPDATE computers SET status = 'online', last_seen_at = NOW(), daemon_version = COALESCE($2, daemon_version),
-            daemon_supervised = COALESCE($3, daemon_supervised)
-      WHERE id = $1 AND revoked_at IS NULL RETURNING company_id`,
-    [computerId, v, sup],
-  )
-  if (rows[0]) await broadcastComputerStatus(computerId, rows[0].company_id, 'online')
+  let detectRequested = Boolean(bumped.rows[0]?.detect_requested_at)
+  if (!bumped.rowCount) {
+    const { rows } = await pool.query<{ company_id: string; detect_requested_at: string | null }>(
+      `UPDATE computers SET status = 'online', last_seen_at = NOW(), daemon_version = COALESCE($2, daemon_version),
+              daemon_supervised = COALESCE($3, daemon_supervised)
+        WHERE id = $1 AND revoked_at IS NULL RETURNING company_id, detect_requested_at`,
+      [computerId, v, sup],
+    )
+    detectRequested = Boolean(rows[0]?.detect_requested_at)
+    if (rows[0]) await broadcastComputerStatus(computerId, rows[0].company_id, 'online')
+  }
+
+  // Keep the advertised engine list current WITHOUT a re-pair. This secondary
+  // refresh is best-effort: a database hiccup here must not turn a successful
+  // liveness update into an HTTP 500. Only paired computers participate; a
+  // cloud computer advertises 'managed' and has no PATH inventory.
+  if (detectedEngines) {
+    try {
+      const { rows } = await pool.query<{ available_engines: string[]; kind: ComputerKind }>(
+        `SELECT available_engines, kind FROM computers WHERE id = $1 AND revoked_at IS NULL`,
+        [computerId],
+      )
+      const row = rows[0]
+      if (row && row.kind !== 'cloud') {
+        const next = mergeDetectedEngines(row.available_engines ?? [], detectedEngines)
+        if (next) {
+          await pool.query(
+            `UPDATE computers SET available_engines = $2::jsonb WHERE id = $1 AND revoked_at IS NULL`,
+            [computerId, JSON.stringify(next)],
+          )
+        }
+      }
+    } catch (err) {
+      console.warn('[computers] heartbeat engine refresh failed:', err instanceof Error ? err.message : err)
+    }
+  }
+  return detectRequested
 }
 
 /** Mark paired computers offline once their heartbeat goes stale, and
@@ -325,7 +496,7 @@ export async function resolveDevice(token: string): Promise<{ computerId: string
 /** Mint a short-lived per-agent runtime JWT for a paired device — but only if
  *  the agent is actually assigned to that device's computer (same company).
  *  This is the credential the daemon uses for the agent's wake-stream SSE and
- *  as CUMORA_AGENT_RUNTIME_TOKEN for the `cumora` shim. */
+ *  daemon-side runtime calls. It never enters the model process or agent home. */
 export async function mintAgentRuntimeToken(args: {
   computerId: string
   agentId: string
@@ -349,9 +520,11 @@ export async function mintAgentRuntimeToken(args: {
  *  overrides so the daemon can pass them to the engine.
  *
  *  When a row has no explicit model, fall back to the deploy-level default
- *  (CUMORA_DEFAULT_CLAUDE_MODEL / CUMORA_DEFAULT_CODEX_MODEL) so every BYOA
+ *  (CUMORA_DEFAULT_CLAUDE_MODEL / CUMORA_DEFAULT_CODEX_MODEL /
+ *  CUMORA_DEFAULT_GROK_MODEL / CUMORA_DEFAULT_CURSOR_MODEL /
+ *  CUMORA_DEFAULT_OPENCODE_MODEL / CUMORA_DEFAULT_PI_MODEL) so every BYOA
  *  daemon gets a consistent pin — independent of whatever model the local
- *  `claude` / `codex` CLI happens to default to today. Critical: a model
+ *  engine CLI happens to default to today. Critical: a model
  *  upgrade in the underlying CLI (e.g. claude 4.7 → 4.8) silently changes
  *  agent behavior on every user's machine unless we pin here. */
 export async function listAgentsForComputer(computerId: string): Promise<
@@ -366,9 +539,24 @@ export async function listAgentsForComputer(computerId: string): Promise<
   const claudeDefault = process.env.CUMORA_DEFAULT_CLAUDE_MODEL?.trim() || null
   const codexDefault = process.env.CUMORA_DEFAULT_CODEX_MODEL?.trim() || null
   const grokDefault = process.env.CUMORA_DEFAULT_GROK_MODEL?.trim() || null
+  const cursorDefault = process.env.CUMORA_DEFAULT_CURSOR_MODEL?.trim() || null
+  const openCodeDefault = process.env.CUMORA_DEFAULT_OPENCODE_MODEL?.trim() || null
+  const piDefault = process.env.CUMORA_DEFAULT_PI_MODEL?.trim() || null
   return rows.map((r) => {
     if (r.model) return r
-    const dflt = r.engine === 'codex' ? codexDefault : r.engine === 'claude' ? claudeDefault : r.engine === 'grok' ? grokDefault : null
+    const dflt = r.engine === 'codex'
+      ? codexDefault
+      : r.engine === 'claude'
+        ? claudeDefault
+        : r.engine === 'grok'
+          ? grokDefault
+          : r.engine === 'cursor'
+            ? cursorDefault
+            : r.engine === 'opencode'
+              ? openCodeDefault
+              : r.engine === 'pi'
+                ? piDefault
+                : null
     return dflt ? { ...r, model: dflt } : r
   })
 }
@@ -379,7 +567,9 @@ export async function listAgentsForComputer(computerId: string): Promise<
 export async function listComputers(companyId: string): Promise<ComputerWithUpgrade[]> {
   const { rows } = await pool.query<ComputerRow>(
     `SELECT id, company_id, owner_user_id, name, kind, available_engines, status,
-            last_seen_at, paired_at, revoked_at, created_at, daemon_version, daemon_supervised
+            last_seen_at, paired_at, revoked_at, created_at, daemon_version, daemon_supervised,
+            COALESCE(detected_engines, '[]'::jsonb) AS detected_engines,
+            engines_detected_at, detect_requested_at
        FROM computers
       WHERE company_id = $1 AND revoked_at IS NULL
       ORDER BY (kind = 'cloud') DESC, created_at ASC`,
@@ -437,7 +627,9 @@ export async function assignAgentToComputer(args: {
   companyId: string
   computerId: string
   engine?: string
-}): Promise<{ kind: ComputerKind; engine: EngineId } | null> {
+  /** When true (or when no engine is named), follow the computer default. */
+  inherit?: boolean
+}): Promise<{ kind: ComputerKind; engine: EngineId; inherit: boolean } | null> {
   const { rows } = await pool.query<{ kind: ComputerKind; available_engines: string[] }>(
     `SELECT kind, available_engines FROM computers
       WHERE id = $1 AND company_id = $2 AND revoked_at IS NULL LIMIT 1`,
@@ -447,23 +639,113 @@ export async function assignAgentToComputer(args: {
   if (!computer) return null
 
   let engine: EngineId
+  let inherit = false
   if (computer.kind === 'cloud') {
     engine = 'managed'
+    inherit = false
   } else {
     const advertised = computer.available_engines ?? []
+    const wantInherit = args.inherit === true || !args.engine
     const requested = args.engine && PAIRABLE_ENGINES.has(args.engine) ? (args.engine as EngineId) : null
-    const pick = (requested && advertised.includes(requested) ? requested : advertised[0]) as EngineId | undefined
+    const pick = (
+      wantInherit
+        ? advertised[0]
+        : (requested && advertised.includes(requested) ? requested : advertised[0])
+    ) as EngineId | undefined
     if (!pick) return null // a paired computer with no usable engine
     engine = pick
+    inherit = wantInherit
   }
 
   const { rowCount } = await pool.query(
-    `UPDATE participants SET computer_id = $1, engine = $2
-      WHERE id = $3 AND company_id = $4 AND kind = 'agent'`,
-    [args.computerId, engine, args.agentId, args.companyId],
+    `UPDATE participants SET computer_id = $1, engine = $2, engine_inherit = $3
+      WHERE id = $4 AND company_id = $5 AND kind = 'agent'`,
+    [args.computerId, engine, inherit, args.agentId, args.companyId],
   )
   if (!rowCount) return null
-  return { kind: computer.kind, engine }
+  return { kind: computer.kind, engine, inherit }
+}
+
+/** Ask the online daemon to re-probe PATH on its next heartbeat. */
+export async function requestEngineDetect(args: {
+  computerId: string
+  companyId: string
+}): Promise<boolean> {
+  const { rowCount } = await pool.query(
+    `UPDATE computers SET detect_requested_at = NOW()
+      WHERE id = $1 AND company_id = $2 AND kind <> 'cloud' AND revoked_at IS NULL`,
+    [args.computerId, args.companyId],
+  )
+  return Boolean(rowCount)
+}
+
+/** Daemon reports a fresh PATH snapshot. Keeps the current default first when
+ *  that engine is still installed. */
+export async function reportDetectedEngines(args: {
+  computerId: string
+  engines?: string[]
+  detected?: unknown
+}): Promise<boolean> {
+  const { rows } = await pool.query<{ available_engines: string[]; company_id: string }>(
+    `SELECT available_engines, company_id FROM computers
+      WHERE id = $1 AND kind <> 'cloud' AND revoked_at IS NULL LIMIT 1`,
+    [args.computerId],
+  )
+  const row = rows[0]
+  if (!row) return false
+  const incoming = (args.engines ?? []).filter((e) => PAIRABLE_ENGINES.has(e))
+  const prevDefault = (row.available_engines ?? []).find((e) => PAIRABLE_ENGINES.has(e))
+  const ordered = prevDefault && incoming.includes(prevDefault)
+    ? [prevDefault, ...incoming.filter((e) => e !== prevDefault)]
+    : incoming
+  const detected = sanitizeDetectedEngines(args.detected, ordered)
+  await pool.query(
+    `UPDATE computers
+        SET available_engines = $2::jsonb,
+            detected_engines = $3::jsonb,
+            engines_detected_at = NOW(),
+            detect_requested_at = NULL
+      WHERE id = $1`,
+    [args.computerId, JSON.stringify(ordered), JSON.stringify(detected)],
+  )
+  await broadcastComputerStatus(args.computerId, row.company_id, 'online')
+  return true
+}
+
+/** Make `engine` this computer's default and move every inheriting agent onto it. */
+export async function setComputerDefaultEngine(args: {
+  computerId: string
+  companyId: string
+  engine: string
+}): Promise<{ engine: EngineId; updated: number } | null> {
+  if (!PAIRABLE_ENGINES.has(args.engine)) return null
+  const { rows } = await pool.query<{ available_engines: string[]; detected_engines: DetectedEngine[] }>(
+    `SELECT available_engines, COALESCE(detected_engines, '[]'::jsonb) AS detected_engines
+       FROM computers
+      WHERE id = $1 AND company_id = $2 AND kind <> 'cloud' AND revoked_at IS NULL LIMIT 1`,
+    [args.computerId, args.companyId],
+  )
+  const computer = rows[0]
+  if (!computer) return null
+  const advertised = computer.available_engines ?? []
+  if (!advertised.includes(args.engine)) return null
+  const engine = args.engine as EngineId
+  const ordered = [engine, ...advertised.filter((e) => e !== engine)]
+  const detected = sanitizeDetectedEngines(computer.detected_engines, ordered)
+  await pool.query(
+    `UPDATE computers
+        SET available_engines = $2::jsonb, detected_engines = $3::jsonb
+      WHERE id = $1`,
+    [args.computerId, JSON.stringify(ordered), JSON.stringify(detected)],
+  )
+  const moved = await pool.query(
+    `UPDATE participants SET engine = $1
+      WHERE computer_id = $2 AND company_id = $3 AND kind = 'agent'
+        AND departed_at IS NULL AND engine_inherit = TRUE`,
+    [engine, args.computerId, args.companyId],
+  )
+  await broadcastComputerStatus(args.computerId, args.companyId, 'online')
+  return { engine, updated: moved.rowCount ?? 0 }
 }
 
 /** Revoke a paired computer: the device token + every derived agent JWT stop

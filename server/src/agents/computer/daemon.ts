@@ -2,8 +2,8 @@
  * `cumora agent computer` — the BYOA daemon.
  *
  * A long-running process on the user's machine (laptop or VPS) that hosts one
- * or more of their Cumora agents, using a local engine (Claude Code / Codex)
- * as each agent's brain. See docs/BYOA.md.
+ * or more of their Cumora agents, using a local engine (Claude Code / Codex / pi /
+ * Grok Build / Cursor Agent / OpenCode) as each agent's brain. See docs/BYOA.md.
  *
  * It talks to the Cumora server only over HTTP — no DB/Redis — so it can run
  * anywhere:
@@ -11,27 +11,43 @@
  *   - then run:    cumora agent computer [--server <url>]
  *
  * Per managed agent it: mints a short-lived runtime JWT, holds a wake-stream
- * SSE connection, and on each wake spawns the engine in the agent's isolated
- * home (~/.cumora/agents/<id>/). The engine acts on Cumora via a `cumora`
- * shim the daemon writes onto its PATH (which POSTs to /runtime/cli).
+ * SSE connection, and on each wake runs the engine in the agent's dedicated
+ * home (~/.cumora/agents/<id>/). Secure adapters impose the host boundary;
+ * a fixed MCP bridge sends file-IPC requests that the daemon forwards to Cumora.
  *
  * Standalone: only Node builtins + the DB-free SSE parser + engine.ts.
  */
-import { createHash } from 'node:crypto'
-import { mkdir, writeFile, readFile, chmod, rm, stat, copyFile, truncate } from 'node:fs/promises'
-import { existsSync } from 'node:fs'
-import { homedir, hostname } from 'node:os'
-import { join, dirname } from 'node:path'
+
 import { execFile, spawn } from 'node:child_process'
+import { createHash, randomUUID } from 'node:crypto'
+import { existsSync, constants as FS_CONSTANTS, type FSWatcher, watch } from 'node:fs'
+import { chmod, copyFile, lstat, mkdir, open, readdir, readFile, rename, rm, stat, truncate, writeFile } from 'node:fs/promises'
+import { homedir, hostname } from 'node:os'
+import { delimiter, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { promisify } from 'node:util'
 
 const execFileP = promisify(execFile)
-import { parseSseStream, wakeStreamWasStable } from '../runtime/sse-parse.js'
-import { detectEngines, getAdapter, ENGINE_IDS, runEngineDoctor, type EngineId, type EngineSession, type EngineRunResult, type EngineUsage, type EngineHopReport } from './engine.js'
-import { usageFromClaude, type TokenUsage } from '../cost.js'
-import { parseTriage, finalizeTriage, isRateLimited } from '../triage-core.js'
+
+import { type TokenUsage, usageFromClaude } from '../cost.js'
 import { GLANCE_YIELD_RULES } from '../glance-protocol.js'
+import {
+  composeMemoryDigest,
+  conversationHeader,
+  memoryIndexPathsForScope,
+  uniqueProjectIds,
+} from '../memory-scope.js'
+import { parseSseStream, wakeStreamWasStable } from '../runtime/sse-parse.js'
+import {
+  mergeWakeBackgroundBriefs,
+  parseWakeData,
+  type WakeBackgroundBrief,
+  wakeHasActionableInput,
+} from '../runtime/wake-options.js'
 import { SKYPE_EMOTICONS_GUIDE } from '../skype-emoticons.js'
+import { finalizeTriage, isRateLimited, parseTriage } from '../triage-core.js'
+import { allowUnsandboxedByoa, detectEnginesWithStatus, ENGINE_IDS, type EngineHopReport, type EngineId, type EngineRunResult, type EngineSession, type EngineUsage, enrichDetectedEngines, evaluateRunnableEngines, getAdapter, runEngineDoctor, snapshotDetectedEngines } from './engine.js'
+
+export { conversationHeader }
 
 const CONFIG_DIR = join(homedir(), '.cumora')
 const CONFIG_PATH = join(CONFIG_DIR, 'computer.json')
@@ -51,6 +67,11 @@ const DEFAULT_SERVER = process.env.CUMORA_SERVER_URL || 'https://api.cumora.ai'
 const TOKEN_REFRESH_SKEW_MS = 5 * 60 * 1000 // refresh 5min before expiry
 const AGENT_POLL_MS = 60_000
 const HEARTBEAT_MS = 30_000
+// How often the daemon re-scans PATH for installed engines. Deliberately much
+// slower than the heartbeat: detection spawns a `which`/`where` per engine, and
+// nobody installs a CLI twice a minute. The heartbeat carries the CACHED result,
+// so the report costs nothing on the 30s tick.
+const ENGINE_RESCAN_MS = 5 * 60 * 1000
 // While an engine turn is in flight, bump the run's updated_at this often so the
 // server's 10-min stale-run sweeper doesn't false-positive a legitimately long
 // turn (a multi-hour Bash, a deep task) as "orphaned". 60s = 10× margin under the
@@ -107,7 +128,7 @@ const AGENDA_QUIET_MS = 90_000
 const AGENDA_CHECK_MS = 60_000
 const MAX_VISIBLE_ERROR_CHARS = 900
 // Big-brain spawn jitter. When an SSE wake fans out to N agents on this
-// computer at the same instant (e.g. a human @all in a group), N claude/codex
+// computer at the same instant (e.g. a human @all in a group), N local-engine
 // subprocesses would spawn in the same millisecond and slam Anthropic/OpenAI
 // in lockstep — observed today as four byoa_engine_failed notices in a row
 // with "Server is temporarily limiting requests · Rate limited" right after
@@ -263,10 +284,16 @@ class AdaptivePacer {
 const spawnPacer = new AdaptivePacer(MIN_SPAWN_INTERVAL_MS)
 
 // ─── self-update ──────────────────────────────────────────────────────────
-// Injected by esbuild at build time (agent-cli/build.mjs). Undefined when run
-// un-bundled (tsx dev); guarded with typeof so that path is a safe no-op.
+// Injected by esbuild at build time (agent-cli/build.mjs). Source-mode
+// launchers may provide CUMORA_VERSION; otherwise development falls back to
+// 0.0.0. The typeof guard keeps an undefined build constant safe at runtime.
 declare const __CUMORA_VERSION__: string | undefined
-const CURRENT_VERSION = typeof __CUMORA_VERSION__ === 'string' ? __CUMORA_VERSION__ : '0.0.0'
+export function resolveCurrentVersion(bundledVersion: string | undefined, envVersion = process.env.CUMORA_VERSION): string {
+  return bundledVersion ?? (envVersion?.trim() || '0.0.0')
+}
+const CURRENT_VERSION = resolveCurrentVersion(
+  typeof __CUMORA_VERSION__ === 'string' ? __CUMORA_VERSION__ : undefined,
+)
 const UPDATE_CHECK_MS = 6 * 60 * 60 * 1000 // re-check npm every 6h
 // Log rotation: the service supervisor (launchd StandardOutPath / systemd) writes
 // the daemon's stdout to ~/.cumora/daemon.log and NEVER rotates it — left alone it
@@ -278,6 +305,11 @@ const SERVICE_LABEL = 'io.cumora.daemon'
  *  exit will be auto-restarted on `cumora@latest` — only then do we self-exit
  *  to apply an update. A manually-run daemon just logs the available version. */
 const SUPERVISED = process.env.CUMORA_SUPERVISED === '1'
+
+export function windowsTaskName(home = homedir()): string {
+  const userKey = createHash('sha256').update(home.toLowerCase()).digest('hex').slice(0, 12)
+  return `Cumora BYOA Daemon (${userKey})`
+}
 
 /** semver-ish a > b for plain MAJOR.MINOR.PATCH (ignores pre-release tags). */
 function versionGt(a: string, b: string): boolean {
@@ -313,6 +345,8 @@ interface RuntimeInboxResponse {
     conversation_kind?: string
     conversation_title?: string
     conversation_topic?: string | null
+    project_id?: string | null
+    project_name?: string | null
     author_name?: string
     author_kind?: string
     body?: string
@@ -427,10 +461,27 @@ function parseArgs(argv: string[]): {
 
 // ─── HTTP helpers ───────────────────────────────────────────────────────
 
+/** Wall-clock cap on every SHORT request/response call to the server (status,
+ *  runs, token mint, heartbeat, agent sync).
+ *
+ *  Without this, a request that never answers — a half-open socket surviving a
+ *  laptop sleep/network switch, a hung proxy, a pod that accepted the connection
+ *  and stopped — parks the turn forever: `catch` only sees throws, never a
+ *  promise that simply doesn't settle. The turn's `finally { this.busy = false }`
+ *  never runs, so the agent stays permanently `busy`, every later wake collapses
+ *  to `turn busy — coalescing`, and the heartbeat interval stops going out until
+ *  the server marks the whole computer offline. One stalled socket takes down
+ *  every agent on the machine.
+ *
+ *  Deliberately NOT applied to the wake-stream (an intentionally long-lived SSE
+ *  connection, which has its own idle/backoff handling) or the npm version check. */
+const HTTP_TIMEOUT_MS = Math.max(1_000, Number(process.env.CUMORA_HTTP_TIMEOUT_MS ?? 20_000))
+
 async function api<T>(serverUrl: string, path: string, init: RequestInit): Promise<T> {
   const res = await fetch(`${serverUrl}${path}`, {
     ...init,
     headers: { 'Content-Type': 'application/json', ...(init.headers ?? {}) },
+    signal: init.signal ?? AbortSignal.timeout(HTTP_TIMEOUT_MS),
   })
   if (!res.ok) {
     const body = await res.text().catch(() => '')
@@ -440,7 +491,9 @@ async function api<T>(serverUrl: string, path: string, init: RequestInit): Promi
 }
 
 /** Fire-and-forget runtime call (status / runs). Never throws — observability
- *  must never break the agent loop. */
+ *  must never break the agent loop. The timeout is what makes that promise hold
+ *  for a server that stops answering rather than refusing (see HTTP_TIMEOUT_MS):
+ *  an abort throws, so it lands in the catch and the turn proceeds. */
 async function runtimeBest(
   serverUrl: string, path: string, token: string, body: unknown,
 ): Promise<unknown> {
@@ -449,6 +502,7 @@ async function runtimeBest(
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
       body: JSON.stringify(body),
+      signal: AbortSignal.timeout(HTTP_TIMEOUT_MS),
     })
     return res.ok ? await res.json().catch(() => null) : null
   } catch { return null }
@@ -461,9 +515,33 @@ async function runtimeGet<T>(
     const res = await fetch(`${serverUrl}/runtime${path}`, {
       method: 'GET',
       headers: { Authorization: `Bearer ${token}` },
+      signal: AbortSignal.timeout(HTTP_TIMEOUT_MS),
     })
     return res.ok ? await res.json().catch(() => null) as T | null : null
   } catch { return null }
+}
+
+/** Which conversation should show "<agent> is typing…" for this turn.
+ *
+ *  The wake's own conversation when it had one. Otherwise derive it from what is
+ *  unread, because a wake frequently carries none: a poll-driven turn never does
+ *  (only an SSE wake sets it, and polling is the only path left when the
+ *  wake-stream is down), and a wake that lands mid-turn is coalesced through
+ *  scheduleWake's busy branch, which re-kicks without a conversation.
+ *
+ *  `seen` is keyed by conversation_id, so the daemon already knows where the work
+ *  came from. With exactly one unread conversation that's unambiguous. With
+ *  several, stay silent rather than light up an arbitrary room — a wrong
+ *  indicator is worse than none, and the reply itself still lands correctly.
+ *
+ *  Exported for tests: this decides whether a working agent looks alive or dead,
+ *  and the "no indicator at all" case is the one users read as a hang. */
+export function typingConversation(
+  wakeConvo: string | null,
+  seen: Map<string, string>,
+): string | null {
+  if (wakeConvo) return wakeConvo
+  return seen.size === 1 ? [...seen.keys()][0] : null
 }
 
 function hashText(text: string): string {
@@ -499,12 +577,17 @@ const POISONED_BODY_RE = /no (?:low|high) surrogate|unpaired surrogate|lone surr
 // mid-turn engine death into a "stale resume target" and threw away the session
 // id that exists to recover the interrupted turn.
 const STALE_RESUME_RE = new RegExp([
-  // "No conversation found with session ID: …", "no such session"
-  String.raw`\bno (?:such )?(?:\w+ )?(?:conversation|session|thread)\b`,
+  // "No conversation found with session ID: …", "no such session",
+  // "No previous sessions found for this project" (gemini, when the whole
+  // chats dir is gone). The trailing `s?` is load-bearing: an engine that
+  // reports the miss in the PLURAL is saying the resume target is gone just as
+  // plainly as the singular, and without it the daemon kept the dead id and
+  // re-sent it every wake — a permanently wedged agent, not a degraded one.
+  String.raw`\bno (?:such )?(?:\w+ )?(?:conversation|session|thread)s?\b`,
   // "Session not found", "conversation no longer exists", "thread has expired"
-  String.raw`\b(?:conversation|session|thread)(?: id)?\b[^\n]{0,24}?\b(?:not found|no longer exists?|does not exist|doesn't exist|has expired|is expired|is invalid|is unknown)\b`,
+  String.raw`\b(?:conversation|session|thread)s?(?: id)?\b[^\n]{0,24}?\b(?:not found|no longer exists?|do(?:es)? not exist|doesn't exist|has expired|is expired|is invalid|is unknown)\b`,
   // "Invalid session id", "unknown conversation", "expired thread"
-  String.raw`\b(?:invalid|unknown|expired|stale|malformed) (?:\w+ )?(?:conversation|session|thread)\b`,
+  String.raw`\b(?:invalid|unknown|expired|stale|malformed) (?:\w+ )?(?:conversation|session|thread)s?\b`,
   // "could not resume", "unable to resume this conversation", "failed to resume"
   String.raw`\b(?:could ?n(?:o|')?t|cannot|can't|unable to|failed to)\b[^\n]{0,24}?\bresume\b`,
   // codex app-server's own wording
@@ -559,6 +642,15 @@ function authFailureHint(engine: EngineId, detail: string): string {
   if (engine === 'grok') {
     return 'Open Grok Build on that computer and run `grok login`, or set XAI_API_KEY, then wake the agent again.'
   }
+  if (engine === 'cursor') {
+    return 'Open a terminal on that computer and run `cursor-agent login` (or fix its quota / API key), then wake the agent again.'
+  }
+  if (engine === 'opencode') {
+    return 'Open a terminal on that computer and run `opencode providers login` (or fix the selected provider/model quota), then wake the agent again.'
+  }
+  if (engine === 'pi') {
+    return 'Open pi on that computer and run `/login` for its provider (or fix the API key / quota), then wake the agent again.'
+  }
   return 'Open Codex on that computer and refresh its login or quota, then wake the agent again.'
 }
 
@@ -566,13 +658,44 @@ function missingEngineMessage(): string {
   return [
     'no supported local agent engine found on PATH',
     '',
-    'Install and sign in to at least one of:',
+    'Secure default — install and sign in to at least one of:',
     '  - Claude Code: install the `claude` CLI, then run `claude` once to sign in',
     '  - Codex: install the `codex` CLI, then run `codex` once to sign in',
+    '',
+    'Unsandboxed compatibility engines (explicit opt-in required):',
     '  - Grok Build: install the `grok` CLI, then run `grok login` once',
+    '  - Cursor Agent: install Cursor (the `cursor-agent` CLI ships with it), then run `cursor-agent login`',
+    '  - OpenCode: install the `opencode` CLI, then run `opencode providers login` once',
+    '  - pi: `npm install -g --ignore-scripts @earendil-works/pi-coding-agent`, then run `pi` once and `/login` a provider',
     '',
     'After that, rerun:',
     '  npx cumora@latest agent computer --pair <code>',
+  ].join('\n')
+}
+
+function sandboxedEngineMessage(installed: readonly EngineId[]): string {
+  return [
+    `installed engines are disabled by Cumora's secure BYOA default: ${installed.join(', ')}`,
+    '',
+    process.platform === 'win32'
+      ? 'Use Codex on native Windows, or run Claude Code inside WSL2.'
+      : 'Install and sign in to Claude Code or Codex.',
+    'Grok, Cursor, OpenCode, pi, Gemini, and native-Windows Claude currently lack',
+    'a Cumora-verified fail-closed host boundary.',
+    '',
+    'Compatibility only (grants the model your host files, environment, and network):',
+    '  CUMORA_BYOA_ALLOW_UNSANDBOXED=1 npx cumora@latest agent computer ...',
+  ].join('\n')
+}
+
+function incapableEngineMessage(blocked: ReadonlyArray<{ id: EngineId; reason: string }>): string {
+  return [
+    'installed secure engines cannot enforce Cumora\'s BYOA boundary:',
+    ...blocked.map(({ id, reason }) => `  - ${id}: ${reason}`),
+    '',
+    'Update the CLI and install any named sandbox dependencies, then retry.',
+    'Compatibility only (disables this capability gate and host boundary):',
+    '  CUMORA_BYOA_ALLOW_UNSANDBOXED=1 npx cumora@latest agent computer ...',
   ].join('\n')
 }
 
@@ -581,7 +704,10 @@ function helpText(): string {
     'cumora agent computer — run your Cumora agents on THIS machine (BYOA)',
     '',
     'The daemon talks to a Cumora server over HTTP and drives a local agent',
-    'engine (Claude Code, Codex, or Grok Build). Pair once, then it runs in the background.',
+    'engine. Claude Code and Codex are sandboxed by default. Grok Build, Cursor',
+    'Agent, OpenCode, pi, Gemini, and native-Windows Claude require the explicit',
+    'high-risk CUMORA_BYOA_ALLOW_UNSANDBOXED=1 compatibility switch.',
+    'Pair once, then the daemon runs in the background.',
     '',
     'Usage:',
     '  npx cumora@latest agent computer --pair <code> [--server <url>] [--engine <id>]',
@@ -611,9 +737,46 @@ function helpText(): string {
 }
 
 async function requireLocalEngine(): Promise<EngineId[]> {
-  const engines = await detectEngines()
-  if (engines.length === 0) throw new Error(missingEngineMessage())
-  return engines
+  const detected = await detectEnginesWithStatus()
+  if (!detected.reliable) {
+    throw new Error('could not scan PATH (`which` / `where` failed). Fix that, then retry pairing.')
+  }
+  if (detected.engines.length === 0) throw new Error(missingEngineMessage())
+  const evaluated = await evaluateRunnableEngines(detected.engines)
+  if (evaluated.runnable.length === 0) {
+    if (evaluated.blocked.length > 0) throw new Error(incapableEngineMessage(evaluated.blocked))
+    throw new Error(sandboxedEngineMessage(detected.engines))
+  }
+  if (evaluated.blocked.length > 0) {
+    console.warn(`[computer] secure engine(s) disabled: ${evaluated.blocked.map(({ id, reason }) => `${id} (${reason})`).join('; ')}`)
+  }
+  return evaluated.runnable
+}
+
+/** Resolve the engine a daemon can actually run from its LIVE PATH inventory. */
+export function resolveAvailableEngine(
+  requested: EngineId | null | undefined,
+  available: readonly EngineId[],
+): EngineId | null {
+  return requested && available.includes(requested) ? requested : (available[0] ?? null)
+}
+
+export interface EngineInventory {
+  current: EngineId[]
+}
+
+/** Replace the shared engine inventory after a trustworthy PATH scan. */
+export function replaceEngineInventory(inventory: EngineInventory, next: readonly EngineId[]): boolean {
+  const current = inventory.current
+  const changed = next.length !== current.length || next.some((engine, i) => engine !== current[i])
+  if (changed) inventory.current = [...next]
+  return changed
+}
+
+/** A user-requested refresh must report even an unchanged snapshot so the
+ * server can clear the pending request and the UI can observe completion. */
+export function shouldReportEngineSnapshot(fingerprint: string, previous: string, force = false): boolean {
+  return force || fingerprint !== previous
 }
 
 // ─── config ─────────────────────────────────────────────────────────────
@@ -631,23 +794,23 @@ async function saveConfig(cfg: DaemonConfig): Promise<void> {
 
 // ─── the `cumora` shim ──────────────────────────────────────────────────
 //
-// A tiny Node executable named `cumora` that the engine calls via bash. It
-// POSTs argv to the server's /runtime/cli, which runs the full CLI server-
-// side with the agent's identity pinned by the JWT. No curl/jq dependency.
+// The engine must be able to use Cumora without also receiving a reusable JWT
+// or arbitrary network access. The fixed MCP bridge calls a tiny `cumora`
+// executable in a daemon-owned tools directory; that client writes argv into a
+// per-agent rendezvous directory outside the model home and waits for the daemon
+// to answer. The daemon alone owns the runtime token and performs the HTTP call.
+//
+// Files rather than a TCP/Unix socket are deliberate: every supported engine
+// can keep tool subprocesses network-denied, and the protocol works on macOS,
+// Linux, native Windows, and WSL without punching a hole in that boundary.
 //
 // Exported for tests: the output-truncation regression below is only observable
 // by running the real shim text against a real pipe.
 export const CUMORA_SHIM = `#!/usr/bin/env node
 'use strict'
 ;(async () => {
-  const url = process.env.CUMORA_AGENT_RUNTIME_URL
-  // Prefer a token FILE (refreshed by the daemon) over the env token: a PERSISTENT
-  // engine process is spawned once, so its env token goes stale on refresh — the
-  // file is always current. Falls back to the env token (one-shot / codex path).
-  var token = process.env.CUMORA_AGENT_RUNTIME_TOKEN
-  var tokenFile = process.env.CUMORA_AGENT_RUNTIME_TOKEN_FILE
-  if (tokenFile) { try { var ft = require('fs').readFileSync(tokenFile, 'utf8').trim(); if (ft) token = ft } catch (e) {} }
-  if (!url || !token) { console.error('cumora: runtime env not set'); process.exit(70) }
+  var ipc = process.env.CUMORA_AGENT_IPC_DIR
+  if (!ipc) { console.error('cumora: runtime IPC not set'); process.exit(70) }
   var argv = process.argv.slice(2)
   // Shell-safe body input. A reply written inline (cumora reply id "..text..")
   // is mangled by bash BEFORE this shim runs: backticks and $(...) get run as
@@ -661,6 +824,8 @@ export const CUMORA_SHIM = `#!/usr/bin/env node
   // rule, front-matter fence, diff header) parsed as a FLAG and the message was
   // silently dropped, and escapes inside it were expanded a second time.
   var fs = require('fs')
+  var path = require('path')
+  var crypto = require('crypto')
   var body = null
   var fi = argv.indexOf('--file')
   if (fi >= 0 && argv[fi + 1] !== undefined) {
@@ -674,17 +839,28 @@ export const CUMORA_SHIM = `#!/usr/bin/env node
     if (body === null) { try { body = fs.readFileSync(0, 'utf8') } catch (e) { body = '' } }
   }
   if (body !== null) argv.push('--', body)
-  const res = await fetch(url + '/cli', {
-    method: 'POST',
-    headers: { 'Authorization': 'Bearer ' + token, 'Content-Type': 'application/json' },
-    body: JSON.stringify({ argv: argv }),
-  })
-  if (!res.ok) {
-    const t = await res.text().catch(() => '')
-    console.error('cumora: HTTP ' + res.status + ' ' + t)
-    process.exit(70)
+  var id = crypto.randomUUID()
+  var requests = path.join(ipc, 'requests')
+  var responses = path.join(ipc, 'responses')
+  var request = path.join(requests, id + '.json')
+  var staged = request + '.' + process.pid + '.tmp'
+  fs.writeFileSync(staged, JSON.stringify({ argv: argv }), { mode: 0o600 })
+  fs.renameSync(staged, request)
+
+  var response = path.join(responses, id + '.json')
+  var deadline = Date.now() + 5 * 60 * 1000
+  while (!fs.existsSync(response)) {
+    if (Date.now() >= deadline) {
+      try { fs.unlinkSync(request) } catch (e) {}
+      console.error('cumora: daemon IPC timed out')
+      process.exit(70)
+    }
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 25)
   }
-  const data = await res.json()
+  var data
+  try { data = JSON.parse(fs.readFileSync(response, 'utf8')) }
+  finally { try { fs.unlinkSync(response) } catch (e) {} }
+  if (data && typeof data.error === 'string' && data.error) console.error('cumora: ' + data.error)
   const code = typeof data.exitCode === 'number' ? data.exitCode : 0
   // Exit from the write CALLBACK, not the next statement: stdout on a PIPE is
   // ASYNC, so process.exit() kills us with the tail still buffered. The engine
@@ -700,11 +876,343 @@ export const CUMORA_SHIM = `#!/usr/bin/env node
 })().catch((e) => { console.error('cumora:', (e && e.message) || e); process.exit(70) })
 `
 
-async function writeShim(binDir: string): Promise<void> {
-  await mkdir(binDir, { recursive: true })
-  const shim = join(binDir, 'cumora')
-  await writeFile(shim, CUMORA_SHIM, 'utf8')
-  await chmod(shim, 0o755)
+/** Restricted Claude does not receive Bash at all. This fixed MCP bridge gives
+ * it one structured tool that invokes the unprivileged file-IPC shim without
+ * a shell. Local-body flags are rejected because the MCP process itself is not
+ * inside Claude's Bash sandbox; callers pass body text as an argv item instead. */
+export const CUMORA_MCP_SHIM = `#!/usr/bin/env node
+'use strict'
+var cp = require('child_process')
+var path = require('path')
+var readline = require('readline')
+var shim = path.join(__dirname, 'cumora')
+var childEnv = {}
+;['PATH', 'HOME', 'USER', 'LOGNAME', 'SHELL', 'TMPDIR', 'TMP', 'TEMP', 'LANG', 'LANGUAGE', 'TERM', 'NO_COLOR', 'SYSTEMROOT', 'COMSPEC', 'PATHEXT', 'WINDIR', 'CUMORA_AGENT_IPC_DIR', 'CUMORA_AGENT_ID'].forEach(function (name) {
+  if (process.env[name] !== undefined) childEnv[name] = process.env[name]
+})
+function send(id, result, error) {
+  var msg = { jsonrpc: '2.0', id: id }
+  if (error) msg.error = { code: -32602, message: error }
+  else msg.result = result
+  process.stdout.write(JSON.stringify(msg) + '\\n')
+}
+function toolError(text) {
+  return { content: [{ type: 'text', text: text }], isError: true }
+}
+function handle(msg) {
+  if (!msg || msg.jsonrpc !== '2.0') return
+  if (msg.method === 'initialize' && msg.id !== undefined) {
+    send(msg.id, {
+      protocolVersion: (msg.params && msg.params.protocolVersion) || '2025-06-18',
+      capabilities: { tools: {} },
+      serverInfo: { name: 'cumora', version: '1.0.0' },
+    })
+    return
+  }
+  if (msg.method === 'tools/list' && msg.id !== undefined) {
+    send(msg.id, { tools: [{
+      name: 'cli',
+      description: 'Act in Cumora. Pass command-line words as argv; put message bodies directly in argv and never use local file paths.',
+      inputSchema: {
+        type: 'object',
+        properties: { argv: { type: 'array', items: { type: 'string' }, minItems: 1, maxItems: 2000 } },
+        required: ['argv'],
+        additionalProperties: false,
+      },
+    }] })
+    return
+  }
+  if (msg.method === 'tools/call' && msg.id !== undefined) {
+    var p = msg.params || {}
+    var argv = p.arguments && p.arguments.argv
+    if (p.name !== 'cli' || !Array.isArray(argv) || !argv.length || argv.length > 2000 || argv.some(function (v) { return typeof v !== 'string' })) {
+      send(msg.id, toolError('invalid Cumora argv'))
+      return
+    }
+    if (argv.some(function (v) { return v === '--file' || v === '--stdin' })) {
+      send(msg.id, toolError('local file/stdin flags are unavailable; pass body text directly in argv'))
+      return
+    }
+    cp.execFile(process.execPath, [shim].concat(argv), {
+      env: childEnv,
+      maxBuffer: 32 * 1024 * 1024,
+      windowsHide: true,
+    }, function (err, stdout, stderr) {
+      var text = String(stdout || '')
+      if (stderr) text += (text ? '\\n' : '') + String(stderr)
+      var failed = !!err
+      send(msg.id, { content: [{ type: 'text', text: text.trimEnd() }], isError: failed })
+    })
+    return
+  }
+  if (msg.method === 'ping' && msg.id !== undefined) send(msg.id, {})
+}
+var rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity })
+rl.on('line', function (line) {
+  try { handle(JSON.parse(line)) }
+  catch (e) { process.stderr.write('cumora-mcp: invalid JSON\\n') }
+})
+`
+
+const CLI_IPC_FALLBACK_POLL_MS = 1_000
+const CLI_IPC_MAX_REQUEST_BYTES = 32 * 1024 * 1024
+const CLI_IPC_MAX_ARGS = 2_000
+
+export interface RuntimeCliBrokerResult {
+  text?: string
+  exitCode: number
+  error?: string
+}
+
+/** File-rendezvous broker used by one AgentRunner.
+ *
+ * Request names come from readdir(), not request content, and are claimed by an
+ * atomic rename before parsing. A malformed/oversized request gets a bounded
+ * error response; it can never turn into a path chosen by the model. */
+export class RuntimeCliBroker {
+  private timer: ReturnType<typeof setInterval> | null = null
+  private watcher: FSWatcher | null = null
+  private pollPromise: Promise<void> | null = null
+  private rerunRequested = false
+  private stopped = false
+  private abortController = new AbortController()
+  private readonly requestsDir: string
+  private readonly responsesDir: string
+
+  constructor(
+    ipcDir: string,
+    private readonly processingDir: string,
+    private readonly invoke: (argv: string[], signal: AbortSignal) => Promise<RuntimeCliBrokerResult>,
+  ) {
+    this.requestsDir = join(ipcDir, 'requests')
+    this.responsesDir = join(ipcDir, 'responses')
+  }
+
+  async start(): Promise<void> {
+    // A stopped broker may be started again by a supervisor. Never clean or
+    // reuse its namespace while the previous drain is still unwinding.
+    if (this.pollPromise) await this.pollPromise.catch(() => {})
+    this.pollPromise = null
+    this.rerunRequested = false
+    await mkdir(this.requestsDir, { recursive: true })
+    await mkdir(this.responsesDir, { recursive: true })
+    await mkdir(this.processingDir, { recursive: true })
+    // Requests/responses cannot survive their daemon process: the bearer token
+    // and server result they belonged to are gone. Remove only this dedicated
+    // IPC namespace, never agent work files.
+    await this.clearDir(this.requestsDir)
+    await this.clearDir(this.responsesDir)
+    await this.clearDir(this.processingDir)
+    this.stopped = false
+    this.abortController = new AbortController()
+    // Directory notifications keep the common path event-driven even when one
+    // computer hosts many agents. A slow fallback poll covers dropped watcher
+    // events and filesystems where fs.watch is unavailable or unreliable.
+    try {
+      this.watcher = watch(this.requestsDir, { persistent: false }, () => {
+        void this.poll().catch((err) => this.logPollFailure(err))
+      })
+      this.watcher.on('error', () => {
+        this.watcher?.close()
+        this.watcher = null
+      })
+    } catch { this.watcher = null }
+    this.timer = setInterval(() => {
+      void this.poll().catch((err) => this.logPollFailure(err))
+    }, CLI_IPC_FALLBACK_POLL_MS)
+    this.timer.unref?.()
+  }
+
+  stop(): void {
+    this.stopped = true
+    this.rerunRequested = false
+    this.abortController.abort()
+    if (this.timer) clearInterval(this.timer)
+    this.timer = null
+    this.watcher?.close()
+    this.watcher = null
+  }
+
+  /** Immediate poll for deterministic tests; the normal runner uses the timer. */
+  poll(): Promise<void> {
+    if (this.stopped) return Promise.resolve()
+    // Coalesce an arbitrary watcher/timer storm into one pending rerun. Every
+    // caller shares the same drain promise, so an explicit await still covers a
+    // request that landed after the active pass took its readdir snapshot.
+    this.rerunRequested = true
+    if (!this.pollPromise) {
+      const drain = this.drainPolls()
+      this.pollPromise = drain
+      // Use both handlers instead of .finally(): ignoring the Promise returned
+      // by finally() would itself create an unhandled rejection on failure.
+      void drain.then(
+        () => { if (this.pollPromise === drain) this.pollPromise = null },
+        () => { if (this.pollPromise === drain) this.pollPromise = null },
+      )
+    }
+    return this.pollPromise
+  }
+
+  private async drainPolls(): Promise<void> {
+    while (!this.stopped && this.rerunRequested) {
+      this.rerunRequested = false
+      const names = await readdir(this.requestsDir).catch(() => [] as string[])
+      for (const name of names) {
+        if (this.stopped || this.abortController.signal.aborted) break
+        if (!/^[0-9a-f-]{36}\.json$/i.test(name)) continue
+        try { await this.handle(name) }
+        catch (err) { this.logPollFailure(err, name) }
+      }
+    }
+  }
+
+  private logPollFailure(err: unknown, name?: string): void {
+    console.error(
+      `[runtime] CLI IPC broker${name ? ` request ${name}` : ''} failed`,
+      err instanceof Error ? err.message : String(err),
+    )
+  }
+
+  private async handle(name: string): Promise<void> {
+    const signal = this.abortController.signal
+    if (signal.aborted) return
+    const source = join(this.requestsDir, name)
+    // Production puts processingDir outside the model-writable Agent home.
+    // Once rename succeeds, the sandbox cannot replace the claimed inode during
+    // the lstat/open gap (including on Windows, where O_NOFOLLOW is unavailable).
+    const claimed = join(this.processingDir, `${name}.${process.pid}.${randomUUID().slice(0, 8)}.processing`)
+    try { await rename(source, claimed) } catch { return }
+    const response = join(this.responsesDir, name)
+    let stagedResponse: string | null = null
+    let result: RuntimeCliBrokerResult
+    try {
+      // Never follow a model-created request symlink with the daemon's broader
+      // privileges. O_NOFOLLOW is defense in depth on POSIX; the private claim
+      // directory closes the check/open race on every supported platform.
+      const before = await lstat(claimed)
+      if (!before.isFile() || before.isSymbolicLink()) {
+        throw new Error('runtime IPC request is not a regular file')
+      }
+      const noFollow = typeof FS_CONSTANTS.O_NOFOLLOW === 'number' ? FS_CONSTANTS.O_NOFOLLOW : 0
+      const file = await open(claimed, FS_CONSTANTS.O_RDONLY | noFollow)
+      let raw: string
+      try {
+        const info = await file.stat()
+        if (!info.isFile() || info.size > CLI_IPC_MAX_REQUEST_BYTES) {
+          throw new Error('runtime IPC request is too large')
+        }
+        raw = await file.readFile('utf8')
+      }
+      finally { await file.close() }
+      const parsed = JSON.parse(raw) as { argv?: unknown }
+      if (!Array.isArray(parsed.argv)
+          || parsed.argv.length > CLI_IPC_MAX_ARGS
+          || parsed.argv.some((arg) => typeof arg !== 'string')) {
+        throw new Error('runtime IPC argv is invalid')
+      }
+      if (signal.aborted) throw new Error('runtime IPC request cancelled')
+      result = await this.invoke(parsed.argv as string[], signal)
+    } catch (err) {
+      if (signal.aborted) {
+        await rm(claimed, { force: true }).catch(() => {})
+        return
+      }
+      result = { exitCode: 70, error: err instanceof Error ? err.message : String(err) }
+    }
+    try {
+      if (signal.aborted) return
+      // Stage in the daemon-private directory. The model can write response
+      // contents only after the final atomic rename, never redirect a privileged
+      // write by pre-creating a symlink at a guessed temporary name.
+      stagedResponse = join(this.processingDir, `${name}.${process.pid}.${randomUUID().slice(0, 8)}.response.tmp`)
+      await writeFile(stagedResponse, JSON.stringify(result), { mode: 0o600 })
+      if (signal.aborted) return
+      await rename(stagedResponse, response)
+      stagedResponse = null
+    } finally {
+      if (stagedResponse) await rm(stagedResponse, { force: true }).catch(() => {})
+      await rm(claimed, { force: true }).catch(() => {})
+    }
+  }
+
+  private async clearDir(dir: string): Promise<void> {
+    const names = await readdir(dir).catch(() => [] as string[])
+    // These directories contain protocol files only. Never recurse into a
+    // model-created directory/junction while cleaning stale traffic.
+    await Promise.all(names.map((name) => rm(join(dir, name), { force: true }).catch(() => {})))
+  }
+}
+
+/** PowerShell only resolves files on PATH through PATHEXT, so the extensionless
+ *  POSIX shim needs a .cmd launcher on Windows. Keep the Node program itself in
+ *  one file so both launchers exercise the exact same argument/HTTP path. */
+export const CUMORA_WINDOWS_SHIM = '@echo off\r\nnode "%~dp0cumora" %*\r\n'
+
+export function prependAgentBinToPath(binDir: string, currentPath = process.env.PATH ?? ''): string {
+  return currentPath ? `${binDir}${delimiter}${currentPath}` : binDir
+}
+
+/** Secure adapters must resolve their own binary from the operator's original
+ * PATH. The agent home is model-writable, so prepending <home>/bin would let a
+ * model plant `claude`/`codex` and escape before the next sandbox starts. */
+export function engineProcessPath(
+  binDir: string,
+  currentPath = process.env.PATH ?? '',
+  unsandboxed = allowUnsandboxedByoa(),
+): string {
+  if (unsandboxed) return prependAgentBinToPath(binDir, currentPath)
+  const writableHome = resolve(dirname(binDir))
+  return currentPath
+    .split(delimiter)
+    // Empty and relative PATH entries resolve against the engine cwd — its
+    // model-writable home — and are therefore engine-shadow paths too.
+    .filter((entry) => {
+      if (!entry || !isAbsolute(entry)) return false
+      const fromHome = relative(writableHome, resolve(entry))
+      return isAbsolute(fromHome) || fromHome === '..' || fromHome.startsWith(`..${sep}`)
+    })
+    .join(delimiter)
+}
+
+async function writeShimFile(path: string, data: string, mode: number): Promise<void> {
+  const staged = join(dirname(path), `.cumora-shim-${process.pid}-${randomUUID()}.tmp`)
+  await writeFile(staged, data, { encoding: 'utf8', mode, flag: 'wx' })
+  try {
+    await chmod(staged, mode)
+    try { await rename(staged, path) }
+    catch (err) {
+      if (process.platform !== 'win32'
+          || !['EEXIST', 'EPERM'].includes((err as NodeJS.ErrnoException).code ?? '')) throw err
+      await rm(path, { force: true })
+      await rename(staged, path)
+    }
+  } finally {
+    await rm(staged, { force: true }).catch(() => {})
+  }
+}
+
+export async function writeShim(
+  binDir: string,
+  platform: NodeJS.Platform = process.platform,
+): Promise<void> {
+  try {
+    const info = await lstat(binDir)
+    if (!info.isDirectory() || info.isSymbolicLink()) {
+      throw new Error(`secure BYOA refuses linked shim directory: ${binDir}`)
+    }
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err
+    await mkdir(binDir, { recursive: true })
+    const created = await lstat(binDir)
+    if (!created.isDirectory() || created.isSymbolicLink()) {
+      throw new Error(`secure BYOA could not create a trusted shim directory: ${binDir}`)
+    }
+  }
+  await writeShimFile(join(binDir, 'cumora'), CUMORA_SHIM, 0o755)
+  await writeShimFile(join(binDir, 'cumora-mcp'), CUMORA_MCP_SHIM, 0o755)
+  if (platform === 'win32') {
+    await writeShimFile(join(binDir, 'cumora.cmd'), CUMORA_WINDOWS_SHIM, 0o600)
+  }
 }
 
 // ─── pairing ────────────────────────────────────────────────────────────
@@ -745,9 +1253,13 @@ async function doPair(code: string, serverUrl: string, preferredEngine?: string)
     }
     engines = [preferredEngine as EngineId, ...detected.filter((e) => e !== preferredEngine)]
   }
+  const snapshot = await snapshotDetectedEngines(engines)
   const paired = await api<{ computerId: string; deviceToken: string }>(
     serverUrl, '/api/computers/pair',
-    { method: 'POST', body: JSON.stringify({ code, hostName: await detectHostName(), engines, version: CURRENT_VERSION, supervised: SUPERVISED }) },
+    { method: 'POST', body: JSON.stringify({
+      code, hostName: await detectHostName(), engines, detected: snapshot,
+      version: CURRENT_VERSION, supervised: SUPERVISED,
+    }) },
   )
   await saveConfig({ serverUrl, computerId: paired.computerId, deviceToken: paired.deviceToken })
   console.log(`[computer] paired as ${paired.computerId} (default engine: ${engines[0] ?? 'none'}; available: ${engines.join(', ') || 'none'}) — starting…`)
@@ -769,12 +1281,10 @@ async function doPair(code: string, serverUrl: string, preferredEngine?: string)
  *    - Auto-flush on every WINDOW_MS tick AND when buffer hits FLUSH_AT.
  *    - flush() can be awaited at "natural pauses" (turn end) to push the tail
  *      promptly without waiting for the timer. */
-type ByoaSource = 'byoa-claude' | 'byoa-codex' | 'byoa-grok'
+type ByoaSource = `byoa-${EngineId}`
 
 function byoaSourceOf(id: EngineId): ByoaSource {
-  if (id === 'claude') return 'byoa-claude'
-  if (id === 'codex') return 'byoa-codex'
-  return 'byoa-grok'
+  return `byoa-${id}`
 }
 
 interface PendingHop {
@@ -858,19 +1368,10 @@ const ENGINE_MODEL_LOCAL = 'local'
 
 /** The model the LOCAL engine should run this agent's turns on.
  *
- *  Cumora pins a model per agent (participants.model, else the deploy-level
- *  CUMORA_DEFAULT_* default) so a CLI upgrade can't silently change behaviour.
- *  That pin is an Anthropic/OpenAI model id — which is simply wrong for a BYOA
- *  operator whose `claude` points at a custom provider (CC Switch and friends):
- *  the provider has never heard of e.g. `claude-opus-4-7`, so EVERY turn dies
- *  with "There's an issue with the selected model". The pin is resolved
- *  server-side, so on hosted Cumora the operator cannot change it, and their
- *  only escape was CUMORA_CLAUDE_ARGS — which also disables the persistent
- *  session and makes them hand-write the entire flag set.
- *
- *  CUMORA_ENGINE_MODEL overrides the pin daemon-side. The value `local` passes
- *  NO model at all, so the CLI runs on whatever it is already configured for —
- *  the same escape CUMORA_TRIAGE_MODEL already gives the small brain.
+ *  BYOA wakes omit `--model` by default so the CLI/account uses its own
+ *  default. (Secure Codex deliberately ignores user config.) The daemon
+ *  discovery list leaves `agent.model` unset; `CUMORA_ENGINE_MODEL=local`
+ *  is the same no-pin path. A concrete `CUMORA_ENGINE_MODEL` still overrides.
  *
  *  Exported for tests. */
 export function resolveEngineModel(
@@ -897,14 +1398,16 @@ export function resolveEngineFastModel(
 class AgentRunner {
   /** Aborted once in stop(). Handed to every one-shot `adapter.run(...)` so the
    *  engine child dies with its runner, the way the persistent session already
-   *  does. Without it those children were orphaned: they keep a valid runtime
-   *  token and the `cumora` shim on PATH, so they go on posting AS the agent
+   *  does. Without it those children were orphaned: they keep the `cumora` IPC
+   *  shim on PATH, so they go on posting AS the agent
    *  while the replacement runner independently answers the same messages. */
   private readonly teardown = new AbortController()
   private token = ''
   private tokenExpiresAt = 0
   private home: string
   private binDir: string
+  private trustedCliDir: string
+  private ipcDir: string
   private sessionFile: string
   private busy = false
   private pendingRerun = false
@@ -925,6 +1428,10 @@ class AgentRunner {
   private engineBackoffUntil = 0
   private stopped = false
   private lastWakeConvo: string | null = null
+  /** Synthetic work delivered with a wake has no durable chat row. Preserve it
+   *  across debounce/coalescing so a brief-only Kanban assignment can drive the
+   *  next turn instead of falling into the empty-inbox cost gate. */
+  private pendingBackgroundBrief: WakeBackgroundBrief | null = null
   /** Pre-turn debounce timer (see WAKE_DEBOUNCE_MS). Non-null = a turn is already
    *  scheduled to start shortly; further wakes fold into it instead of stacking. */
   private wakeDebounceTimer: ReturnType<typeof setTimeout> | null = null
@@ -938,6 +1445,10 @@ class AgentRunner {
    *  the cold start. Null = not yet started, dead (respawn next turn), or this
    *  engine/config has no persistent mode (a custom args override). */
   private engineSession: EngineSession | null = null
+  /** The currently awaited engine operation (persistent send or one-shot run).
+   * Runner replacement aborts/stops it and awaits this barrier before the next
+   * runner rewrites persona or standing-prompt files. */
+  private activeEngineRun: Promise<EngineRunResult> | null = null
   /** When the last engine turn (chat OR agenda) finished — the "quiet" anchor for
    *  agenda wakes, and the throttle for how often we check the board. */
   private lastTurnEndedAt = 0
@@ -953,6 +1464,9 @@ class AgentRunner {
   private lastGroupSteerAt = 0
   private pollTimer: ReturnType<typeof setInterval> | undefined
   private readonly adapter
+  /** Privileged local broker: the engine sees only its IPC directory, while the
+   *  daemon keeps the short-lived runtime JWT in memory. */
+  private cliBroker: RuntimeCliBroker | null = null
   /** Buffered ledger reporter — collects per-hop usage from the engine and
    *  POSTs to /runtime/llm-calls so the universal llm_calls ledger sees BYOA
    *  trajectory. Created lazily on first use. */
@@ -969,6 +1483,13 @@ class AgentRunner {
   ) {
     this.home = join(AGENTS_ROOT, agent.id)
     this.binDir = join(this.home, 'bin')
+    // The fixed MCP server runs outside the model sandbox. Its source and the
+    // sibling IPC shim therefore live outside the model-writable Agent home.
+    this.trustedCliDir = join(CONFIG_DIR, '.runtime-cli-tools', this.agent.id)
+    // Keep even the IPC parent outside the model-writable home. Secure Codex is
+    // granted only the two leaf request/response directories; Claude reaches
+    // them through the fixed MCP bridge, not a model-controlled shell.
+    this.ipcDir = join(CONFIG_DIR, '.runtime-cli-ipc', this.agent.id)
     this.sessionFile = join(SESSIONS_DIR, `${agent.id}.session`)
     this.adapter = getAdapter(engine)
   }
@@ -980,16 +1501,15 @@ class AgentRunner {
     return this.hopReporter
   }
 
-  /** Map an engine's raw EngineUsage → universal TokenUsage. Both Claude and
-   *  Codex (which adapters their codex.totals into Claude-shaped fields, see
-   *  CodexSession.turnUsage) report via the EngineUsage interface, so a single
-   *  shape covers both. */
+  /** Map every adapter's raw EngineUsage → universal TokenUsage. Adapters
+   *  normalize their native counters into this Claude-shaped interface, so a
+   *  single ledger path covers every BYOA engine. */
   private hopUsageOf(u: EngineUsage): TokenUsage {
     return usageFromClaude(u as unknown as Record<string, unknown>)
   }
 
-  /** Called by ClaudeSession / CodexSession for every assistant hop (Claude)
-   *  or every turn-completed (Codex). Pushes one PendingHop into the batched
+  /** Called by engine sessions/stream trackers for every provider hop. Pushes
+   *  one PendingHop into the batched
    *  reporter; never throws. The engine's optional enrichment hints
    *  (hopIndex/toolUses/textChars) ride along in `extras` — these are exactly
    *  the columns the operator needs to ANSWER "why was this hop expensive?"
@@ -1064,11 +1584,17 @@ class AgentRunner {
 
   /** Drop the session id AND tear down any persistent engine process so the next
    *  wake spawns a genuinely clean session (no --resume of the bad context). */
-  private resetEngineSession(reason: string): void {
+  private async resetEngineSession(reason: string): Promise<void> {
     console.warn(`[computer] ${this.agent.id} ${reason} — starting a FRESH engine session next wake`)
     this.setSessionId(null)
-    this.engineSession?.stop()
+    await this.engineSession?.stop({ force: true })
     this.engineSession = null
+  }
+
+  private async trackEngineRun(run: Promise<EngineRunResult>): Promise<EngineRunResult> {
+    this.activeEngineRun = run
+    try { return await run }
+    finally { if (this.activeEngineRun === run) this.activeEngineRun = null }
   }
 
   private async persistSessionId(): Promise<void> {
@@ -1094,7 +1620,25 @@ class AgentRunner {
 
   async start(): Promise<void> {
     await this.adapter.seedHome(this.home, { id: this.agent.id, name: this.agent.name, role: this.agent.role, systemPrompt: this.agent.systemPrompt })
-    await writeShim(this.binDir)
+    if (allowUnsandboxedByoa()) await writeShim(this.binDir)
+    await writeShim(this.trustedCliDir)
+    // Versions before the broker stored a live bearer token beside the shim.
+    // Remove it before any new engine process can inspect the old home.
+    try {
+      const bin = await lstat(this.binDir)
+      if (!bin.isDirectory() || bin.isSymbolicLink()) {
+        throw new Error(`secure BYOA refuses linked legacy shim directory: ${this.binDir}`)
+      }
+      await rm(join(this.binDir, '.runtime-token'), { force: true })
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err
+    }
+    this.cliBroker = new RuntimeCliBroker(
+      this.ipcDir,
+      join(CONFIG_DIR, '.runtime-cli-broker', this.agent.id),
+      (argv, signal) => this.invokeRuntimeCli(argv, signal),
+    )
+    await this.cliBroker.start()
     await this.loadSessionId()
     void this.streamLoop()
     // SSE-independent safety net (see INBOX_POLL_MS): drain the inbox on a slow
@@ -1111,10 +1655,12 @@ class AgentRunner {
     if (this.wakeDebounceTimer) { clearTimeout(this.wakeDebounceTimer); this.wakeDebounceTimer = null }
   }
 
-  stop(): void {
+  async stop(options: { forceEngine?: boolean } = {}): Promise<void> {
     this.beginStop()
-    this.engineSession?.stop()
+    const session = this.engineSession
     this.engineSession = null
+    this.cliBroker?.stop()
+    this.cliBroker = null
     // Kill a one-shot engine child too. sync() tears a runner down on any
     // config change (engine/model/persona) or unassign while the daemon keeps
     // running, which is exactly where an orphan does damage: it would still be
@@ -1124,6 +1670,10 @@ class AgentRunner {
     // (e.g. the agent was mid-turn when the daemon restarts for an update).
     this.hopReporter?.stop()
     this.hopReporter = null
+    await Promise.allSettled([
+      session?.stop({ force: options.forceEngine }) ?? Promise.resolve(),
+      this.activeEngineRun ?? Promise.resolve(),
+    ])
   }
 
   /** Does this runner's live config still match the latest server state? The
@@ -1140,22 +1690,56 @@ class AgentRunner {
       && this.agent.fastModel === agent.fastModel
   }
 
-  private async ensureToken(): Promise<string> {
+  private async ensureToken(signal?: AbortSignal): Promise<string> {
     if (this.token && Date.now() < this.tokenExpiresAt - TOKEN_REFRESH_SKEW_MS) return this.token
     const minted = await api<{ token: string; expiresInSeconds: number }>(
       this.cfg.serverUrl, `/api/agents/${this.agent.id}/runtime-token`,
-      { method: 'POST', headers: { Authorization: `Bearer ${this.cfg.deviceToken}` }, body: '{}' },
+      { method: 'POST', headers: { Authorization: `Bearer ${this.cfg.deviceToken}` }, body: '{}', signal },
     )
     this.token = minted.token
     this.tokenExpiresAt = Date.now() + minted.expiresInSeconds * 1000
-    // Persist to the file the cumora shim reads, so a long-lived (persistent) engine
-    // process always picks up the REFRESHED token rather than its stale spawn-time env.
-    try { await writeFile(join(this.binDir, '.runtime-token'), this.token, { mode: 0o600 }) } catch { /* shim falls back to the env token */ }
     return this.token
   }
 
-  /** Env handed to the engine subprocess: the `cumora` shim on PATH, wired to
-   *  this agent's runtime URL + token. */
+  /** Execute one shim request outside the model's sandbox. The broker accepts
+   *  only argv strings; identity, URL, Authorization, redirects, and token
+   *  refresh remain daemon-owned and cannot be changed by the model. */
+  private async invokeRuntimeCli(argv: string[], lifecycleSignal: AbortSignal): Promise<RuntimeCliBrokerResult> {
+    const requestAbort = new AbortController()
+    const timeout = setTimeout(() => requestAbort.abort(), HTTP_TIMEOUT_MS)
+    const onLifecycleAbort = () => requestAbort.abort()
+    if (lifecycleSignal.aborted) requestAbort.abort()
+    else lifecycleSignal.addEventListener('abort', onLifecycleAbort, { once: true })
+    try {
+      const token = await this.ensureToken(requestAbort.signal)
+      if (requestAbort.signal.aborted) return { exitCode: 70, error: 'runtime IPC request cancelled' }
+      const res = await fetch(`${this.cfg.serverUrl}/runtime/cli`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+        body: JSON.stringify({ argv }),
+        signal: requestAbort.signal,
+      })
+      if (!res.ok) {
+        const body = await res.text().catch(() => '')
+        return { exitCode: 70, error: `HTTP ${res.status} ${body.slice(0, 200)}`.trim() }
+      }
+      const data = await res.json() as { text?: unknown; exitCode?: unknown }
+      return {
+        text: typeof data.text === 'string' ? data.text : '',
+        exitCode: typeof data.exitCode === 'number' ? data.exitCode : 0,
+      }
+    } catch (err) {
+      return { exitCode: 70, error: err instanceof Error ? err.message : String(err) }
+    } finally {
+      clearTimeout(timeout)
+      lifecycleSignal.removeEventListener('abort', onLifecycleAbort)
+    }
+  }
+
+  /** Env handed to the engine subprocess. Secure mode preserves the operator's
+   *  original PATH so model-writable <home>/bin cannot shadow the engine binary;
+   *  compatibility mode alone exposes its legacy CLI shim there. No server URL
+   *  or bearer token crosses the model-process boundary. */
   /** Big-brain model for the local engine, after the CUMORA_ENGINE_MODEL escape. */
   private engineModel(): string | null {
     return resolveEngineModel(this.agent.model, process.env.CUMORA_ENGINE_MODEL)
@@ -1169,20 +1753,17 @@ class AgentRunner {
   private engineEnv(): NodeJS.ProcessEnv {
     return {
       ...process.env,
-      PATH: `${this.binDir}:${process.env.PATH ?? ''}`,
-      CUMORA_AGENT_RUNTIME_URL: `${this.cfg.serverUrl}/runtime`,
-      CUMORA_AGENT_RUNTIME_TOKEN: this.token,
-      // A long-lived engine reads the FRESH token from this file (the env token
-      // above goes stale on refresh); the shim prefers the file, falls back to env.
-      CUMORA_AGENT_RUNTIME_TOKEN_FILE: join(this.binDir, '.runtime-token'),
+      PATH: engineProcessPath(this.binDir),
+      CUMORA_AGENT_IPC_DIR: this.ipcDir,
+      CUMORA_AGENT_MCP_SHIM: join(this.trustedCliDir, 'cumora-mcp'),
       CUMORA_AGENT_ID: this.agent.id,
     }
   }
 
   /** The long-lived engine process for this agent (persistent stream-json),
    *  created lazily and reused across wakes so turns 2..N skip the cold start.
-   *  Returns null if the engine has no persistent mode (codex / a custom
-   *  CLAUDE_ARGS override) — the caller then falls back to one-shot run(). If the
+   *  Returns null if the engine has no persistent mode (Cursor/OpenCode, Codex
+   *  fallback, or custom args) — the caller then uses one-shot run(). If the
    *  prior process has died it respawns, resuming this.sessionId so context
    *  carries across the restart. */
   private ensureEngineSession(): EngineSession | null {
@@ -1271,16 +1852,19 @@ class AgentRunner {
     return [...ids]
   }
 
-  /** Preload the memory index (memory/MEMORY.md) so it's ALWAYS in the wake
-   *  prompt — the lightweight BYOA analog of the cloud agent's RAG memory
-   *  preload. We inject only the small index; the agent opens detail files on
-   *  demand. Capped so a runaway index can't blow up the prompt. */
-  private async memoryDigest(): Promise<string> {
-    try {
-      const txt = (await readFile(join(this.home, 'memory', 'MEMORY.md'), 'utf8')).trim()
-      if (!txt) return ''
-      return txt.length > 4000 ? `${txt.slice(0, 4000)}\n…(truncated — cat the file for the rest)` : txt
-    } catch { return '' }  // no index yet
+  /** Preload global + current-project memory indexes. Existing
+   *  `memory/MEMORY.md` stays GLOBAL; project work lives under
+   *  `memory/projects/<id>/MEMORY.md`. A no-project wake injects global
+   *  only — same contract as cloud `loadMemory`. */
+  private async memoryDigest(projectIds: readonly string[] = []): Promise<string> {
+    const parts: Array<{ label: string; body: string }> = []
+    for (const rel of memoryIndexPathsForScope(projectIds)) {
+      try {
+        const txt = (await readFile(join(this.home, rel), 'utf8')).trim()
+        if (txt) parts.push({ label: rel, body: txt })
+      } catch { /* missing index is fine */ }
+    }
+    return composeMemoryDigest(parts)
   }
 
   /** Triage the inbox on the LOCAL small brain. The whole point of BYOA is that
@@ -1302,15 +1886,14 @@ class AgentRunner {
     await spawnPacer.gate()
     const controller = new AbortController()
     const timer = setTimeout(() => controller.abort(), TRIAGE_TIMEOUT_MS)
-    let res: { text: string; error?: string; usage?: EngineUsage }
+    let res: { text: string; error?: string; usage?: EngineUsage; model?: string | null }
     try {
       await mkdir(TRIAGE_DIR, { recursive: true })
       res = await this.adapter.classify({
         cwd: TRIAGE_DIR,
         prompt: `${payload.instructions}\n\n${payload.input}`,
         env: this.engineEnv(),
-        // Engine picks its own cheap default (claude→haiku, codex→gpt-5.4-mini);
-        // CUMORA_TRIAGE_MODEL overrides for either.
+        // Engine picks its own cheap default; CUMORA_TRIAGE_MODEL overrides it.
         model: process.env.CUMORA_TRIAGE_MODEL,
         signal: controller.signal,
       })
@@ -1371,8 +1954,9 @@ class AgentRunner {
       const verdict = finalizeTriage(parsed, 'support-model-local')
       // Record the gate's cache-aware cost (fire-and-forget). A BYOA triage runs
       // LOCAL + cold-session — its input is uncached, the cost this ledger exists
-      // to weigh. usage is present for claude (json output), absent for codex.
-      void this.recordTriageUsage(token, verdict.actionable, verdict.reason, res.usage)
+      // to weigh. usage is present for Claude, Cursor, and OpenCode; absent for
+      // the current Codex/Grok one-shot classifiers.
+      void this.recordTriageUsage(token, verdict.actionable, verdict.reason, res.usage, res.model)
       return verdict
     }
     if (payload.failClosed) {
@@ -1393,19 +1977,24 @@ class AgentRunner {
     }
   }
 
-  /** Triage model id for pricing (the local cerebellum: claude→haiku,
-   *  grok→grok-4.5, codex→gpt-5.4-mini), honoring a CUMORA_TRIAGE_MODEL override. */
+  /** Triage model id for pricing, honoring CUMORA_TRIAGE_MODEL. Cursor,
+   *  OpenCode and pi have no universal cheap alias, so a reported/pinned stream
+   *  model wins and the agent model is only a fallback. */
   private triageModel(): string {
-    return process.env.CUMORA_TRIAGE_MODEL
-      || (this.adapter.id === 'claude' ? 'haiku' : this.adapter.id === 'grok' ? 'grok-4.5' : 'gpt-5.4-mini')
+    if (process.env.CUMORA_TRIAGE_MODEL) return process.env.CUMORA_TRIAGE_MODEL
+    if (this.adapter.id === 'claude') return 'haiku'
+    if (this.adapter.id === 'grok') return 'grok-4.5'
+    if (this.adapter.id === 'codex') return 'gpt-5.4-mini'
+    if (this.adapter.id === 'opencode') return this.agent.model ?? '<opencode-default>'
+    if (this.adapter.id === 'pi') return this.agent.model ?? '<pi-default>'
+    return this.agent.model ?? '<cursor-default>'
   }
 
-  /** Post one local-triage record to the cost ledger. Best-effort. `usage` is the
-   *  engine's raw breakdown (claude); undefined → recorded as unmeasured (codex). */
-  private async recordTriageUsage(token: string, actionable: boolean, reason: string, usage?: EngineUsage): Promise<void> {
+  /** Post one local-triage record to the cost ledger. Best-effort. */
+  private async recordTriageUsage(token: string, actionable: boolean, reason: string, usage?: EngineUsage, model?: string | null): Promise<void> {
     await runtimeBest(this.cfg.serverUrl, '/triage', token, {
       source: `byoa-${this.adapter.id}`,
-      model: this.triageModel(),
+      model: model || this.triageModel(),
       actionable,
       reason,
       usage: usage ? usageFromClaude(usage) : null,
@@ -1440,7 +2029,7 @@ class AgentRunner {
     } catch { return null }
   }
 
-  private async snapshotUnread(token: string): Promise<{ seen: Map<string, string>; digest: string; hasReal: boolean }> {
+  private async snapshotUnread(token: string): Promise<{ seen: Map<string, string>; digest: string; hasReal: boolean; projectIds: string[] }> {
     const inbox = await runtimeGet<RuntimeInboxResponse>(this.cfg.serverUrl, '/inbox', token)
     const seen = new Map<string, string>()
     // Unread grouped BY CONVERSATION (first-seen order), each with the header
@@ -1466,10 +2055,13 @@ class AgentRunner {
       if (row.kind !== 'system' || (alarm && (!alarm.assigneeId || alarm.assigneeId === this.agent.id))) hasReal = true
       let convo = byConvo.get(row.conversation_id)
       if (!convo) {
-        const kind = row.conversation_kind ? ` [${row.conversation_kind}]` : ''
-        const title = row.conversation_title ? ` "${row.conversation_title}"` : ''
-        let head = `# ${row.conversation_id}${kind}${title}`
-        if (row.conversation_topic) head += `\n  Topic: ${row.conversation_topic}`
+        const head = conversationHeader({
+          conversation_id: row.conversation_id,
+          conversation_kind: row.conversation_kind,
+          conversation_title: row.conversation_title,
+          conversation_topic: row.conversation_topic,
+          project_name: row.project_name,
+        })
         convo = { head, msgs: [] }
         byConvo.set(row.conversation_id, convo)
       }
@@ -1485,7 +2077,10 @@ class AgentRunner {
       // <convo> '<body>' --quote <message_id>`.
       convo.msgs.push(`  [${row.id}] ${row.conversation_id}  ${who}: ${body}`)
     }
-    return { seen, digest: renderInboxDigest(byConvo), hasReal }
+    const projectIds = uniqueProjectIds(
+      (inbox?.rows ?? []).map((r) => (typeof r.project_id === 'string' ? r.project_id : null)),
+    )
+    return { seen, digest: renderInboxDigest(byConvo), hasReal, projectIds }
   }
 
   /** Advance this agent's read cursor over the conversations it just saw, so a
@@ -1558,11 +2153,12 @@ class AgentRunner {
       // Skype emoticons — shared with the cloud agent so a BYOA agent is as
       // expressive, not stuck on native emoji only.
       `${SKYPE_EMOTICONS_GUIDE}\n\n` +
-      `Memory: your only durable store lives under \`memory/\`, indexed by \`memory/MEMORY.md\`. ` +
-      `Consult it before acting. When the operator asks you to remember something (or you learn a ` +
-      `durable fact), WRITE it to a file under \`memory/\` and add a one-line pointer in MEMORY.md — ` +
-      `saying "got it" does NOT persist. Your in-context chat history can be wiped by compaction; ` +
-      `memory files remain. Keep MEMORY.md self-sufficient as a recovery point.\n\n` +
+      `Memory: durable store under \`memory/\` (global identity, indexed by \`memory/MEMORY.md\`) ` +
+      `and \`memory/projects/<projectId>/\` for unpinned work facts of the current project. ` +
+      `This wake injects only global + this project's index — other projects are out of scope. ` +
+      `Write project decisions/materials under \`memory/projects/<id>/\` (and a pointer in that folder's MEMORY.md); ` +
+      `write identity-level facts under \`memory/\`. Pinning a memory makes it global. ` +
+      `Saying "got it" does NOT persist. Chat history can be wiped by compaction; memory files remain.\n\n` +
       `Drive what you own forward — see a task through. Multi-step turns are fine; you do NOT have to ` +
       `fragment. If someone DMs you mid-task, answer briefly then keep going. The only thing to avoid ` +
       `is a pointless loop. If progress is waiting on a quiet teammate, follow up (short @<their-id> ` +
@@ -1596,8 +2192,33 @@ class AgentRunner {
         ? `Your unread messages (ALREADY FETCHED — no need to re-run \`cumora inbox\` / \`cumora messages\` to re-read ` +
           `these; but DO \`cumora glance\` before posting in a group, to catch anything posted while you compose):\n${inboxDigest}\n\n`
         : `Run \`cumora inbox\`, then \`cumora messages <conversationId> --tail 30\`, to catch up.\n\n`) +
-      (memoryDigest ? `Your memory index (\`memory/MEMORY.md\`):\n${memoryDigest}\n\n` : ``) +
+      (memoryDigest ? `Your memory index (global \`memory/MEMORY.md\` + current project, if any):\n${memoryDigest}\n\n` : ``) +
       (roster ? `Your team right now (trust over memory — current roster; use these ids for @mentions and \`cumora dm\`):\n${roster}\n` : ``)
+    ).trimEnd()
+  }
+
+  /** Per-turn delta for a deliberate manual wake carrying its own work brief.
+   * Unlike a background agenda scan, this is already an actionable user/team
+   * assignment and must run even when there is no unread chat row. */
+  private manualBriefDelta(
+    brief: WakeBackgroundBrief,
+    memoryDigest: string,
+    inboxDigest: string,
+    roster?: string,
+  ): string {
+    return (
+      `Current time (UTC): ${new Date().toISOString()} — use this for any --at / deadline math.\n\n` +
+      `Someone just put this work on you directly. This is a deliberate manual action, not a scan or heartbeat, ` +
+      `so ACT on the brief even when the chat inbox is empty. Handle the work, or state plainly why you are not ` +
+      `the right owner; do not silently drop it.\n\n` +
+      `Brief: ${brief.title}\n` +
+      `Source: ${brief.source ?? 'manual'}\n\n` +
+      `${brief.body}\n\n` +
+      (inboxDigest
+        ? `Unread messages that arrived with this wake (also handle anything addressed to you):\n${inboxDigest}\n\n`
+        : '') +
+      (memoryDigest ? `Your memory index (global \`memory/MEMORY.md\` + current project, if any):\n${memoryDigest}\n\n` : '') +
+      (roster ? `Your team (use these ids for @mentions):\n${roster}\n` : '')
     ).trimEnd()
   }
 
@@ -1615,7 +2236,7 @@ class AgentRunner {
       `never nag, never revive a finished thread. Coordinate before you commit (claim before shared work, trust card status); ` +
       `follow your standing instructions for mechanics.\n\n` +
       `${brief}\n\n` +
-      (memoryDigest ? `Your memory index (\`memory/MEMORY.md\`):\n${memoryDigest}\n\n` : ``) +
+      (memoryDigest ? `Your memory index (global \`memory/MEMORY.md\` + current project, if any):\n${memoryDigest}\n\n` : ``) +
       (roster ? `Your team (use these ids for @mentions):\n${roster}\n` : ``)
     ).trimEnd()
   }
@@ -1686,9 +2307,9 @@ class AgentRunner {
       const resumeSessionId = this.sessionId
       const session = this.ensureEngineSession()
       const prompt = this.turnPrompt(session, this.agendaDelta(ag.brief, memoryDigest, roster))
-      const result = session
-        ? await session.send(prompt)
-        : await this.adapter.run({
+      const engineRun = session
+        ? session.send(prompt)
+        : this.adapter.run({
           home: this.home, prompt, env: this.engineEnv(),
           model: this.engineModel(), fastModel: this.engineFastModel(),
           resumeSessionId: this.sessionId, onLog: (line) => this.logEngineLine(line),
@@ -1698,6 +2319,7 @@ class AgentRunner {
           onHopUsage: (r) => this.onEngineHop(r, 'agent-turn'),
           signal: this.teardown.signal,
         })
+      const result = await this.trackEngineRun(engineRun)
       if (session?.sessionId) this.setSessionId(session.sessionId)
       if (session && !session.alive) this.engineSession = null
       if (!session && result.sessionId) this.setSessionId(result.sessionId)
@@ -1706,7 +2328,7 @@ class AgentRunner {
       turnModel = result.model
       if (result.error) engineError = this.visibleEngineError(exitCode, result.error)
       if (engineError && this.mustResetSession(engineError, !!resumeSessionId)) {
-        this.resetEngineSession(this.resetReason(engineError))
+        await this.resetEngineSession(this.resetReason(engineError))
       }
     } catch (err) {
       exitCode = 1
@@ -1770,8 +2392,16 @@ class AgentRunner {
    *  wake ARMS a short timer; subsequent wakes within the window fold in (return
    *  early). When it fires we run ONE turn that snapshots ALL unread — so a burst
    *  becomes a single big-engine spawn. The poll path and SSE wakes route here. */
-  private scheduleWake(reason: string, convo?: string | null): void {
+  private scheduleWake(
+    reason: string,
+    convo?: string | null,
+    backgroundBrief?: WakeBackgroundBrief | null,
+  ): void {
     if (this.stopped) return
+    this.pendingBackgroundBrief = mergeWakeBackgroundBriefs(
+      this.pendingBackgroundBrief,
+      backgroundBrief,
+    )
     if (this.busy) {
       // A turn is already running. Coalesce as usual (the rerun re-reads the inbox),
       // BUT if this wake is a DIRECT ping, STEER it into the running turn so the
@@ -1860,6 +2490,7 @@ class AgentRunner {
       return
     }
     this.busy = true
+    let activeBackgroundBrief: WakeBackgroundBrief | null = null
     try {
       do {
         this.pendingRerun = false
@@ -1885,26 +2516,38 @@ class AgentRunner {
         const turnStart = Date.now()
         await this.ensureToken()
         const token = this.token
-        // Consume the wake's conversation: only a turn driven by a fresh wake
-        // FOR a conversation shows a "typing…" indicator there. Clearing it
-        // means a reconnect/cold-start catch-up turn (which reuses no wake)
-        // won't flash phantom "typing" in whatever conversation last woke us.
-        const convo = this.lastWakeConvo
+        // Consume the wake's conversation, so a later turn that reuses no wake
+        // can't flash phantom "typing" in whatever conversation last woke us.
+        // (The fallback below is derived from CURRENTLY unread messages, so it
+        // can't go stale the way a leftover wake value could.)
+        const wakeConvo = this.lastWakeConvo
         this.lastWakeConvo = null
+        activeBackgroundBrief = this.pendingBackgroundBrief
+        this.pendingBackgroundBrief = null
         // Snapshot what's unread BEFORE triaging, so triage provably sees a
         // superset of what we may ack — a real task that lands during/after
         // triage keeps a higher id, stays out of `seen`, and so survives to
         // drive the coalesced rerun rather than being silently acked away.
-        const { seen, digest, hasReal } = await this.snapshotUnread(token)
-        // HARD COST GATE (content-blind, fail-closed): if nothing unread is a
-        // real human/agent message — empty, or system-only relays/status/
-        // membership notices — NEVER run triage and NEVER spawn the big engine.
-        // System chatter is not a task. Ack it so it stops re-triggering, go
-        // available, and wait for genuine content. This is the daemon-side
-        // backstop against the "stale-wake storm" (a recurring system message
-        // that otherwise woke opus on every ~20s poll). The big brain is for
-        // real content only — under no circumstances spend it on system noise.
-        if (!hasReal) {
+        const { seen, digest, hasReal, projectIds } = await this.snapshotUnread(token)
+        // Which conversation should show "<agent> is typing…"? Prefer the one the
+        // wake named, but fall back to the unread we just snapshotted, because a
+        // wake often carries no conversation at all:
+        //
+        //   - a POLL-driven turn never has one (only an SSE wake sets
+        //     lastWakeConvo), and polling is the ONLY path left whenever the
+        //     wake-stream is down;
+        //   - a wake that arrives while this agent is mid-turn is coalesced, and
+        //     scheduleWake's busy branch re-kicks without a conversation.
+        //
+        // Both cases are exactly when a human IS waiting, and with no indicator
+        // the agent reads as dead: it can work for minutes — engine spawned, turn
+        // running — while the room shows nothing at all.
+        const convo = typingConversation(wakeConvo, seen)
+        // HARD COST GATE (content-blind, fail-closed): system-only inbox noise
+        // is not a task. A validated manual backgroundBrief IS a task, though:
+        // Kanban assignment/mention wakes deliberately have no chat row, and
+        // dropping that SSE payload here was why BYOA cards stayed in Todo.
+        if (!wakeHasActionableInput(hasReal, activeBackgroundBrief)) {
           await this.ackSeen(token, seen)
           await runtimeBest(this.cfg.serverUrl, '/status', token, { status: 'avail' })
           // No per-tick log: this is the idle steady state (every poll × agent),
@@ -1914,7 +2557,10 @@ class AgentRunner {
           await this.maybeAgendaTurn(token)
           continue
         }
-        const triage = await this.inboxTriage(token)
+        // A deliberate manual brief is already actionable, just like the cloud
+        // `briefedManual` path. Only ordinary inbox wakes need the small-brain
+        // triage decision.
+        const triage = activeBackgroundBrief ? null : await this.inboxTriage(token)
         const triageMs = Date.now() - turnStart // ensureToken + snapshot + triage
         // Triage was rate-limited → STOP. Do NOT retry, do NOT wake the big brain,
         // do NOT ack (the message is retried after the cooldown). Back off
@@ -1971,14 +2617,22 @@ class AgentRunner {
         // routing, one-of-us claimReply, mechanical direct-post, relay turn-claim —
         // was the divergence that broke chains and is GONE. Cost backstops remain:
         // the actionable gate above + the per-minute activation rate floor.
-        console.log(`[computer] ${this.agent.id} turn START (${reason}) — triage ${triageMs}ms, spawning ${this.adapter.id}${convo ? ` for ${convo}` : ''}`)
+        const gateLabel = activeBackgroundBrief
+          ? `manual brief ${activeBackgroundBrief.source ?? 'unknown'}`
+          : `triage ${triageMs}ms`
+        console.log(`[computer] ${this.agent.id} turn START (${reason}) — ${gateLabel}, spawning ${this.adapter.id}${convo ? ` for ${convo}` : ''}`)
         await runtimeBest(this.cfg.serverUrl, '/status', token, { status: 'thinking' })
         // "<agent> is typing…" in the conversation that woke us, refreshed
         // while the engine works (BYOA runs can be long), cleared at the end.
         let typingTimer: ReturnType<typeof setInterval> | undefined
         if (convo) {
           const ping = (): void => { void runtimeBest(this.cfg.serverUrl, '/typing', token, { conversationId: convo, done: false }) }
-          const thinkingPing = (): void => { void runtimeBest(this.cfg.serverUrl, '/thinking/mark', token, { conversationIds: [convo], ttlSec: 60 }) }
+          // Stamp every conversation in this wake, not just the trigger.
+          // Mixed-project wakes then fall back to GLOBAL on memory writes
+          // instead of guessing the trigger group's project.
+          const wakeConvos = [...seen.keys()]
+          const thinkingIds = wakeConvos.length > 0 ? wakeConvos : [convo]
+          const thinkingPing = (): void => { void runtimeBest(this.cfg.serverUrl, '/thinking/mark', token, { conversationIds: thinkingIds, ttlSec: 60 }) }
           ping()
           thinkingPing()
           typingTimer = setInterval(() => {
@@ -1995,7 +2649,18 @@ class AgentRunner {
           // first poster's message; preflight previously saw "nothing newer."
         }
         const run = (await runtimeBest(this.cfg.serverUrl, '/runs', token, {
-          trigger: { source: 'byoa', engine: this.adapter.id },
+          trigger: {
+            source: activeBackgroundBrief ? 'byoa-manual' : 'byoa',
+            engine: this.adapter.id,
+            ...(activeBackgroundBrief
+              ? {
+                  backgroundBrief: {
+                    source: activeBackgroundBrief.source ?? 'manual',
+                    title: activeBackgroundBrief.title,
+                  },
+                }
+              : {}),
+          },
         })) as { runId?: string } | null
         // Pin runId so per-hop ledger rows link back to this turn (see
         // maybeAgendaTurn for the same hook).
@@ -2020,8 +2685,9 @@ class AgentRunner {
           console.log(`[computer] ${this.agent.id} big-brain sem acquired (queue depth was ${semQueueDepth + 1} including self)`)
         }
         try {
+          const turnBackgroundBrief = activeBackgroundBrief
           const [memoryDigest, triageNote, roster] = await Promise.all([
-            this.memoryDigest(),
+            this.memoryDigest(projectIds),
             Promise.resolve(this.formatTriageNote(triage)),
             // Live team roster (names + roles + ids), fetched fresh from the
             // server so a locally-run agent knows WHO its teammates are and what
@@ -2035,7 +2701,10 @@ class AgentRunner {
           const session = this.ensureEngineSession()
           // Standing scaffold rides the session's system-prompt file; send only the
           // small per-turn delta when it does (else inline it — see turnPrompt).
-          const prompt = this.turnPrompt(session, this.chatDelta(memoryDigest, triageNote, digest, roster))
+          const delta = turnBackgroundBrief
+            ? this.manualBriefDelta(turnBackgroundBrief, memoryDigest, digest, roster)
+            : this.chatDelta(memoryDigest, triageNote, digest, roster)
+          const prompt = this.turnPrompt(session, delta)
           if (session) {
             // PERSISTENT path: feed this turn into the long-lived process — no cold
             // start (the first turn paid it; turns 2..N reuse the booted process).
@@ -2045,7 +2714,7 @@ class AgentRunner {
             const capture = setInterval(() => { if (session.sessionId) this.setSessionId(session.sessionId) }, 2000)
             capture.unref?.()
             try {
-              result = await session.send(prompt)
+              result = await this.trackEngineRun(session.send(prompt))
             } finally {
               clearInterval(capture)
             }
@@ -2054,8 +2723,8 @@ class AgentRunner {
             // (with --resume this.sessionId to carry context across the restart).
             if (!session.alive) this.engineSession = null
           } else {
-            // One-shot path: codex, or a user CLAUDE_ARGS override — spawn per turn.
-            result = await this.adapter.run({
+            // One-shot path: Cursor/OpenCode, Codex fallback, or a custom args override.
+            result = await this.trackEngineRun(this.adapter.run({
               home: this.home,
               prompt,
               env: this.engineEnv(),
@@ -2065,7 +2734,7 @@ class AgentRunner {
               onLog: (line) => this.logEngineLine(line),
               onHopUsage: (r) => this.onEngineHop(r, 'agent-turn'),
               signal: this.teardown.signal,
-            })
+            }))
             if (result.sessionId) this.setSessionId(result.sessionId)
           }
           exitCode = result.exitCode
@@ -2076,7 +2745,7 @@ class AgentRunner {
           // be carried forward — drop it AND tear down any persistent process so
           // the next wake starts clean (otherwise --resume re-overflows forever).
           if (engineError && this.mustResetSession(engineError, !!resumeSessionId)) {
-            this.resetEngineSession(this.resetReason(engineError))
+            await this.resetEngineSession(this.resetReason(engineError))
           }
         } catch (err) {
           console.error(`[computer] ${this.agent.id} engine spawn failed:`, err instanceof Error ? err.message : err)
@@ -2142,6 +2811,13 @@ class AgentRunner {
             usage: turnUsage ? usageFromClaude(turnUsage) : null,
           })
         }
+        if (engineError && activeBackgroundBrief) {
+          this.pendingBackgroundBrief = mergeWakeBackgroundBriefs(
+            activeBackgroundBrief,
+            this.pendingBackgroundBrief,
+          )
+        }
+        activeBackgroundBrief = null
         // Clean turn → ack everything this turn saw. If the engine replied it
         // already advanced these cursors (monotonic ack is a no-op then); if it
         // read the room and chose silence, this is what stops the same inbox
@@ -2157,6 +2833,13 @@ class AgentRunner {
         reason = 'rerun (coalesced wake)'
       } while (this.pendingRerun && !this.stopped)
     } catch (err) {
+      if (activeBackgroundBrief) {
+        this.pendingBackgroundBrief = mergeWakeBackgroundBriefs(
+          activeBackgroundBrief,
+          this.pendingBackgroundBrief,
+        )
+        activeBackgroundBrief = null
+      }
       // A turn-level failure — token mint 502 (e.g. a server pod rolling), a
       // runtime hiccup, a transient network drop — must NEVER escape and crash
       // the daemon, which would take EVERY hosted agent offline at once. Log it
@@ -2194,20 +2877,20 @@ class AgentRunner {
             // sees the relay with full memory of its place — so it continues
             // the sequence instead of racing on a stale snapshot. A steer that
             // lands while busy is coalesced into exactly one rerun (pendingRerun).
-            let convo: string | null = null
-            let deliveryMs: number | null = null
-            try {
-              const d = evt.data ? (JSON.parse(evt.data) as { conversationId?: string; at?: number }) : {}
-              convo = typeof d.conversationId === 'string' ? d.conversationId : null
-              // evt.at = server's publish time. The gap to now is the
-              // server→daemon delivery latency (the first place to look when
-              // "receiving a message is slow"). Includes any client/server clock
-              // skew, so read it as a trend, not an absolute.
-              if (typeof d.at === 'number') deliveryMs = Date.now() - d.at
-              if (convo) this.lastWakeConvo = convo
-            } catch { /* malformed payload — ignore */ }
-            console.log(`[computer] ${this.agent.id} SSE ${evt.event} received${convo ? ` convo=${convo}` : ''}${deliveryMs != null ? ` deliveryLatency=${deliveryMs}ms` : ''}`)
-            this.scheduleWake(`sse-${evt.event}`, convo)
+            const wake = parseWakeData(evt.data)
+            const convo = wake.conversationId
+            const backgroundBrief = evt.event === 'wake' && wake.options.trigger === 'manual'
+              ? wake.options.backgroundBrief ?? null
+              : null
+            // evt.at = server's publish time. The gap to now is the
+            // server→daemon delivery latency (the first place to look when
+            // "receiving a message is slow"). Includes any client/server clock
+            // skew, so read it as a trend, not an absolute.
+            const deliveryMs = wake.at === null ? null : Date.now() - wake.at
+            if (convo) this.lastWakeConvo = convo
+            const trigger = wake.options.trigger ? `:${wake.options.trigger}` : ''
+            console.log(`[computer] ${this.agent.id} SSE ${evt.event}${trigger} received${convo ? ` convo=${convo}` : ''}${backgroundBrief ? ` brief=${backgroundBrief.source ?? 'manual'}` : ''}${deliveryMs != null ? ` deliveryLatency=${deliveryMs}ms` : ''}`)
+            this.scheduleWake(`sse-${evt.event}${trigger}`, convo, backgroundBrief)
           }
           // 'ready' is a no-op keepalive.
         }
@@ -2266,6 +2949,17 @@ function installTimestampedLogging(): void {
 
 async function doRun(serverOverride?: string): Promise<void> {
   installTimestampedLogging()
+  if (allowUnsandboxedByoa()) {
+    console.warn('[computer] SECURITY WARNING: CUMORA_BYOA_ALLOW_UNSANDBOXED=1 — local model engines may read host files, inherit credentials, and use the network')
+  } else {
+    for (const name of [
+      'CUMORA_CLAUDE_ARGS', 'CUMORA_CODEX_ARGS', 'CUMORA_GROK_ARGS',
+      'CUMORA_CURSOR_ARGS', 'CUMORA_OPENCODE_ARGS', 'CUMORA_PI_ARGS',
+      'CUMORA_GEMINI_ARGS', 'CUMORA_TRIAGE_ARGS',
+    ]) {
+      if (process.env[name]) console.warn(`[computer] ignoring ${name}: custom engine argv requires CUMORA_BYOA_ALLOW_UNSANDBOXED=1`)
+    }
+  }
   // Global safety net: a long-running daemon hosting every one of the user's
   // agents must NOT die because one async path threw — a transient 502 from a
   // server pod rolling, a network blip, a malformed event. Node ≥15 turns an
@@ -2286,26 +2980,31 @@ async function doRun(serverOverride?: string): Promise<void> {
     return
   }
   if (serverOverride) cfg.serverUrl = serverOverride
-  let available: EngineId[]
+  let initialEngines: EngineId[]
   try {
-    available = await requireLocalEngine()
+    initialEngines = await requireLocalEngine()
   } catch (err) {
     console.error(`[computer] ${err instanceof Error ? err.message : String(err)}`)
     process.exitCode = 70
     return
   }
-  console.log(`[computer] cumora ${CURRENT_VERSION} · starting ${cfg.computerId} @ ${cfg.serverUrl} (engines: ${available.join(', ')})`)
+  const engineInventory: EngineInventory = { current: initialEngines }
+  console.log(`[computer] cumora ${CURRENT_VERSION} · starting ${cfg.computerId} @ ${cfg.serverUrl} (engines: ${engineInventory.current.join(', ')})`)
   // Record what THIS process is running, keyed by pid, so `--status` can report
   // the version of the live service instance reliably (cross-checked against the
   // running pid — survives log rotation, no log-scraping).
+  const windowsShutdownRequest = process.platform === 'win32'
+    ? windowsShutdownRequestPath(process.pid)
+    : null
+  if (windowsShutdownRequest) await rm(windowsShutdownRequest, { force: true }).catch(() => {})
   await writeRunningState()
   if (!SUPERVISED) {
-    console.log(`[computer] 💡 tip: run \`npx cumora@latest agent computer --install-service\` to keep this running in the background — auto-start on boot, auto-restart on crash, and auto-update. (This terminal must stay open otherwise.)`)
+    console.log(`[computer] 💡 tip: run \`npx cumora@latest agent computer --install-service\` to keep this running in the background — auto-start when you sign in, auto-restart on crash, and auto-update. (This terminal must stay open otherwise.)`)
   }
 
   const runners = new Map<string, AgentRunner>()
 
-  const sync = async (): Promise<void> => {
+  const syncOnce = async (): Promise<void> => {
     let agents: AgentInfo[]
     try {
       agents = await api<AgentInfo[]>(cfg.serverUrl, '/api/computers/me/agents', {
@@ -2315,18 +3014,29 @@ async function doRun(serverOverride?: string): Promise<void> {
       console.warn('[computer] agent sync failed:', err instanceof Error ? err.message : err)
       return
     }
+    const available = engineInventory.current
     for (const agent of agents) {
-      const engine: EngineId | null =
-        agent.engine && available.includes(agent.engine) ? agent.engine : (available[0] ?? null)
-      if (!engine) continue
+      const engine = resolveAvailableEngine(agent.engine, available)
+      if (!engine) {
+        // A successful rescan may legitimately find that the last installed CLI
+        // was removed. Stop an existing runner instead of leaving it alive on an
+        // engine this machine no longer has.
+        const existing = runners.get(agent.id)
+        if (existing) {
+          console.log(`[computer] no installed engine remains for ${agent.name} (${agent.id}) → stopping runner`)
+          runners.delete(agent.id)
+          await existing.stop({ forceEngine: true })
+        }
+        continue
+      }
       const existing = runners.get(agent.id)
       if (existing) {
         if (existing.configMatches(agent, engine)) continue
         // Engine/model/persona was edited in Cumora — restart the runner so the
         // change takes effect on the next wake without a daemon restart.
         console.log(`[computer] agent ${agent.name} (${agent.id}) config changed → restarting on ${engine}`)
-        existing.stop()
         runners.delete(agent.id)
+        await existing.stop({ forceEngine: true })
       }
       const runner = new AgentRunner(cfg, agent, engine)
       runners.set(agent.id, runner)
@@ -2336,20 +3046,116 @@ async function doRun(serverOverride?: string): Promise<void> {
     // Agents removed from this computer: stop their runners.
     const live = new Set(agents.map((a) => a.id))
     for (const [id, runner] of runners) {
-      if (!live.has(id)) { runner.stop(); runners.delete(id) }
+      if (!live.has(id)) {
+        runners.delete(id)
+        await runner.stop({ forceEngine: true })
+      }
     }
+  }
+
+  // Poll ticks and reconnects can overlap. Serialize reconciliation so a later
+  // pass cannot create a replacement while the prior pass is still awaiting
+  // termination of that Agent's old process tree.
+  let syncInFlight: Promise<void> | null = null
+  const sync = (): Promise<void> => {
+    if (syncInFlight) return syncInFlight
+    const running = syncOnce().finally(() => {
+      if (syncInFlight === running) syncInFlight = null
+    })
+    syncInFlight = running
+    return running
+  }
+
+  // Last snapshot we successfully described to the server, as a JSON fingerprint.
+  let lastEngineSnapshot = ''
+  let lastCapabilityWarning = ''
+
+  // Engines this machine can currently run, re-scanned on a slow timer. Reported
+  // on every heartbeat so installing another supported CLI takes effect without
+  // re-pairing — the daemon is already online and can see PATH itself, so there
+  // is no reason to make the user mint a new pairing token for it.
+  const scanEnginesOnce = async (forceReport: boolean): Promise<void> => {
+    try {
+      const detected = await detectEnginesWithStatus()
+      if (!detected.reliable) return  // broken `which` / `where` — keep the last good list
+      const evaluated = await evaluateRunnableEngines(detected.engines)
+      const next = evaluated.runnable
+      const capabilityWarning = evaluated.blocked.map(({ id, reason }) => `${id} (${reason})`).join('; ')
+      if (capabilityWarning !== lastCapabilityWarning) {
+        lastCapabilityWarning = capabilityWarning
+        if (capabilityWarning) console.warn(`[computer] secure engine(s) disabled: ${capabilityWarning}`)
+      }
+      const previous = engineInventory.current
+      const changed = replaceEngineInventory(engineInventory, next)
+      if (changed) {
+        console.log(`[computer] engines on PATH changed: ${previous.join(', ') || 'none'} → ${next.join(', ') || 'none'}`)
+      }
+      // Heartbeat already advertises the live inventory. This snapshot is
+      // only the PATH display the app reads — pairable engines, never the
+      // detect-only bins Electron lists on the Me page. It carries each
+      // engine's version *as installed on this machine*: the app renders it
+      // verbatim and never probes its own PATH, because whoever is looking at
+      // the card is usually not sitting at the machine it describes.
+      const snapshot = await enrichDetectedEngines(await snapshotDetectedEngines(next))
+      // Report on version drift too, not just install/uninstall — upgrading an
+      // engine in place leaves the engine *list* identical, and that is exactly
+      // when the card's version line goes stale.
+      const fingerprint = JSON.stringify(snapshot)
+      if (shouldReportEngineSnapshot(fingerprint, lastEngineSnapshot, forceReport)) {
+        lastEngineSnapshot = fingerprint
+        await api(cfg.serverUrl, '/api/computers/me/engines', {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${cfg.deviceToken}` },
+          body: JSON.stringify({ engines: next, detected: snapshot }),
+        }).catch((err) => {
+          console.warn('[computer] engine snapshot report failed', err instanceof Error ? err.message : err)
+        })
+      }
+      // This is the same live inventory sync() uses to choose an agent's
+      // adapter. Updating only a heartbeat cache would advertise a newly
+      // installed engine while silently running that agent on the old default.
+    } catch { /* transient — the next tick retries */ }
+  }
+
+  // Timer/startup/requested scans can land together. Share an in-flight scan;
+  // if a forced request arrives during it, run once more so its acknowledgement
+  // cannot be swallowed by the older scan finishing afterward.
+  let rescanInFlight: Promise<void> | null = null
+  let forcedRescanPending = false
+  const rescanEngines = (forceReport = false): Promise<void> => {
+    forcedRescanPending ||= forceReport
+    if (rescanInFlight) return rescanInFlight
+    const running = (async () => {
+      let first = true
+      while (first || forcedRescanPending) {
+        first = false
+        const force = forcedRescanPending
+        forcedRescanPending = false
+        await scanEnginesOnce(force)
+      }
+    })().finally(() => {
+      if (rescanInFlight === running) rescanInFlight = null
+    })
+    rescanInFlight = running
+    return running
   }
 
   const heartbeat = async (): Promise<void> => {
     try {
-      await fetch(`${cfg.serverUrl}/api/computers/heartbeat`, {
+      const response = await fetch(`${cfg.serverUrl}/api/computers/heartbeat`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${cfg.deviceToken}` },
+        // A heartbeat that never answers must not outlive its own interval, or
+        // the beats queue up behind a dead socket and the computer reads offline.
+        signal: AbortSignal.timeout(HTTP_TIMEOUT_MS),
         // `supervised` tells the server HOW this daemon runs (service vs. a
         // foreground command), so the app's upgrade banner can show the right
         // update instructions for this machine.
-        body: JSON.stringify({ version: CURRENT_VERSION, supervised: SUPERVISED }),
+        body: JSON.stringify({ version: CURRENT_VERSION, supervised: SUPERVISED, engines: engineInventory.current }),
       })
+      if (!response.ok) return
+      const heartbeatResult = await response.json().catch(() => null) as { detectRequested?: boolean } | null
+      if (heartbeatResult?.detectRequested) void rescanEngines(true)
     } catch { /* transient — next tick retries */ }
   }
 
@@ -2360,6 +3166,12 @@ async function doRun(serverOverride?: string): Promise<void> {
   }
   const poll = setInterval(() => { void sync() }, AGENT_POLL_MS)
   const beat = setInterval(() => { void heartbeat() }, HEARTBEAT_MS)
+  const rescan = setInterval(() => { void rescanEngines() }, ENGINE_RESCAN_MS)
+  rescan.unref?.()
+  // Pairing reports a cheap paths-only snapshot so the user is not kept waiting
+  // on CLI spawns. Fill in the versions right after startup instead of leaving
+  // the card blank until the first 5-minute tick.
+  void rescanEngines()
   // Keep the service log from filling the disk: rotate at boot, then periodically.
   void rotateLogsIfNeeded()
   const logrot = setInterval(() => { void rotateLogsIfNeeded() }, LOG_ROTATE_MS)
@@ -2367,6 +3179,7 @@ async function doRun(serverOverride?: string): Promise<void> {
 
   let upd: ReturnType<typeof setInterval> | undefined
   let idleWatch: ReturnType<typeof setInterval> | undefined
+  let controlWatch: ReturnType<typeof setInterval> | undefined
   let shuttingDown = false
   const anyBusy = (): boolean => [...runners.values()].some((r) => r.isBusy)
 
@@ -2377,19 +3190,29 @@ async function doRun(serverOverride?: string): Promise<void> {
   const shutdown = async (why: string): Promise<void> => {
     if (shuttingDown) return
     shuttingDown = true
-    clearInterval(poll); clearInterval(beat); clearInterval(logrot)
+    clearInterval(poll); clearInterval(beat); clearInterval(logrot); clearInterval(rescan)
     if (upd) clearInterval(upd)
     if (idleWatch) clearInterval(idleWatch)
+    if (controlWatch) clearInterval(controlWatch)
+    if (windowsShutdownRequest) await rm(windowsShutdownRequest, { force: true }).catch(() => {})
     for (const runner of runners.values()) runner.beginStop() // no new turns; leave in-flight running
     const deadline = Date.now() + SHUTDOWN_GRACE_MS
     if (anyBusy()) console.log(`[computer] ${why}: waiting up to ${Math.round(SHUTDOWN_GRACE_MS / 1000)}s for in-flight turn(s) to finish…`)
     while (anyBusy() && Date.now() < deadline) await new Promise((r) => setTimeout(r, 500))
-    for (const runner of runners.values()) runner.stop() // now tear down engine children
+    // process.exit() follows immediately, so engine-specific delayed fallbacks
+    // cannot run. Force each child to receive its termination signal first.
+    await Promise.all([...runners.values()].map((runner) => runner.stop({ forceEngine: true })))
     console.log(`[computer] shutting down (${why})`)
     process.exit(0)
   }
   process.on('SIGINT', () => { void shutdown('SIGINT') })
   process.on('SIGTERM', () => { void shutdown('SIGTERM') })
+  if (windowsShutdownRequest) {
+    controlWatch = setInterval(() => {
+      if (existsSync(windowsShutdownRequest)) void shutdown('service control')
+    }, 250)
+    controlWatch.unref?.()
+  }
 
   // Self-update: compare to npm's latest periodically. When supervised
   // (--install-service), a clean exit relaunches the service on cumora@latest =
@@ -2438,15 +3261,118 @@ async function checkForUpdate(onSupervisedUpdate: () => void): Promise<void> {
 
 /** Absolute path to npx next to the node that's running us, so the supervisor
  *  doesn't depend on its (minimal) PATH resolving `npx`. Falls back to PATH. */
-function resolveNpx(): string {
-  const sibling = join(dirname(process.execPath), 'npx')
-  return existsSync(sibling) ? sibling : 'npx'
+export function resolveNpx(
+  platform: NodeJS.Platform = process.platform,
+  execPath = process.execPath,
+): string {
+  const executable = platform === 'win32' ? 'npx.cmd' : 'npx'
+  const sibling = join(dirname(execPath), executable)
+  return existsSync(sibling) ? sibling : executable
+}
+
+function windowsSupervisorPath(): string {
+  return join(CONFIG_DIR, 'daemon-supervisor.ps1')
+}
+
+function windowsSupervisorLauncherPath(): string {
+  return join(CONFIG_DIR, 'daemon-supervisor.vbs')
+}
+
+function windowsSupervisorDisabledPath(): string {
+  return join(CONFIG_DIR, 'daemon-supervisor.disabled')
+}
+
+function windowsShutdownRequestPath(pid: number): string {
+  return join(CONFIG_DIR, `shutdown-${pid}.request`)
+}
+
+function quotePowerShell(value: string): string {
+  return `'${value.replaceAll("'", "''")}'`
+}
+
+/** The scheduled task starts this watchdog at login. It deliberately restarts
+ *  after every daemon exit, including the clean exit used to apply an update. */
+export function renderWindowsSupervisor(
+  npx: string,
+  serverUrl: string,
+  logPath: string,
+  disabledPath = windowsSupervisorDisabledPath(),
+  path = process.env.PATH ?? '',
+): string {
+  return [
+    "$ErrorActionPreference = 'Continue'",
+    "$env:CUMORA_SUPERVISED = '1'",
+    `$env:PATH = ${quotePowerShell(path)}`,
+    '$utf8 = New-Object System.Text.UTF8Encoding($false)',
+    `while (-not (Test-Path -LiteralPath ${quotePowerShell(disabledPath)})) {`,
+    `  & ${quotePowerShell(npx)} -y cumora@latest agent computer --server ${quotePowerShell(serverUrl)} 2>&1 | ForEach-Object {`,
+    `    [System.IO.File]::AppendAllText(${quotePowerShell(logPath)}, ([string]$_ + [Environment]::NewLine), $utf8)`,
+    '  }',
+    '  Start-Sleep -Seconds 5',
+    '}',
+    '',
+  ].join('\r\n')
+}
+
+function quoteVbScript(value: string): string {
+  return `"${value.replaceAll('"', '""')}"`
+}
+
+/** Task Scheduler's interactive PowerShell action can still acquire a visible
+ *  Windows Terminal host on Windows 11, even with `-WindowStyle Hidden`. Launch
+ *  through the GUI-subsystem wscript.exe instead; WScript.Shell.Run's window
+ *  style 0 keeps PowerShell and its watchdog process tree hidden from birth. */
+export function renderWindowsSupervisorLauncher(scriptPath: string): string {
+  const command = `powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File "${scriptPath.replaceAll('"', '""')}"`
+  return [
+    'Set shell = CreateObject("WScript.Shell")',
+    // Wait for the watchdog so Task Scheduler keeps the task in Running state
+    // and refuses duplicate /Run requests while this supervisor is alive.
+    `shell.Run ${quoteVbScript(command)}, 0, True`,
+    '',
+  ].join('\r\n')
+}
+
+export function windowsScheduledTaskCommand(launcherPath: string): string {
+  return `wscript.exe //B //Nologo "${launcherPath.replaceAll('"', '""')}"`
+}
+
+export function windowsScheduledTaskCreateArgs(
+  launcherPath: string,
+  taskName = windowsTaskName(),
+): string[] {
+  return [
+    '/Create', '/TN', taskName,
+    '/TR', windowsScheduledTaskCommand(launcherPath),
+    '/SC', 'ONLOGON', '/RL', 'LIMITED', '/IT', '/F',
+  ]
+}
+
+export function windowsScheduledTaskSettingsCommand(taskName = windowsTaskName()): string {
+  return `$settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable; Set-ScheduledTask -TaskName ${quotePowerShell(taskName)} -Settings $settings | Out-Null`
+}
+
+export function windowsScheduledTaskQueryCommand(taskName = windowsTaskName()): string {
+  return `try { Get-ScheduledTask -TaskName ${quotePowerShell(taskName)} -ErrorAction Stop | Out-Null; exit 0 } catch { if ($_.FullyQualifiedErrorId -like 'CmdletizationQuery_NotFound_TaskName,*') { exit 3 }; Write-Error $_; exit 1 }`
+}
+
+async function isWindowsTaskInstalled(taskName = windowsTaskName()): Promise<boolean> {
+  try {
+    await execFileP('powershell.exe', [
+      '-NoProfile', '-NonInteractive', '-Command', windowsScheduledTaskQueryCommand(taskName),
+    ])
+    return true
+  } catch (err) {
+    if (String((err as { code?: number | string }).code) === '3') return false
+    throw err
+  }
 }
 
 /** Install a per-user supervisor (LaunchAgent on macOS, systemd --user on
- *  Linux) that runs `npx -y cumora@latest agent computer --server <url>` with
- *  auto-restart + run-at-boot. `@latest` + restart-on-update is what makes the
- *  daemon self-update (see checkForUpdate). Must be paired first. */
+ *  Linux, Task Scheduler on Windows) that runs
+ *  `npx -y cumora@latest agent computer --server <url>` with auto-restart +
+ *  start-at-login. `@latest` + restart-on-update is what makes the daemon
+ *  self-update (see checkForUpdate). Must be paired first. */
 async function installService(serverUrl: string): Promise<void> {
   if (!(await loadConfig())) {
     throw new Error('pair this computer first: cumora agent computer --pair <code>')
@@ -2508,7 +3434,51 @@ WantedBy=default.target
     return
   }
 
-  throw new Error(`--install-service supports macOS and Linux (not ${process.platform})`)
+  if (process.platform === 'win32') {
+    const scriptPath = windowsSupervisorPath()
+    const launcherPath = windowsSupervisorLauncherPath()
+    const disabledPath = windowsSupervisorDisabledPath()
+    const taskName = windowsTaskName()
+    const replacing = await isWindowsTaskInstalled(taskName)
+    await writeFile(scriptPath, renderWindowsSupervisor(npx, serverUrl, logPath, disabledPath), 'utf8')
+    await writeFile(launcherPath, renderWindowsSupervisorLauncher(scriptPath), 'utf8')
+    try {
+      // Always recreate with /F: an existing task may still point at the old
+      // direct-PowerShell action, so merely replacing the scripts is not enough.
+      await execFileP('schtasks.exe', windowsScheduledTaskCreateArgs(launcherPath, taskName))
+      await execFileP('powershell.exe', [
+        '-NoProfile', '-NonInteractive', '-Command', windowsScheduledTaskSettingsCommand(taskName),
+      ])
+    } catch (err) {
+      if (!replacing) {
+        try {
+          await execFileP('schtasks.exe', ['/Delete', '/TN', taskName, '/F'])
+        } catch (rollbackErr) {
+          throw new Error(`scheduled task setup failed and rollback could not delete '${taskName}'; the watchdog script was kept in place (${rollbackErr instanceof Error ? rollbackErr.message : String(rollbackErr)})`, { cause: err })
+        }
+        await rm(scriptPath, { force: true }).catch(() => {})
+        await rm(launcherPath, { force: true }).catch(() => {})
+      }
+      throw err
+    }
+    await writeFile(disabledPath, '', 'utf8')
+    await killRunningDaemons()
+    await stopWindowsWatchdog(taskName)
+    // The old watchdog could have spawned a daemon between the first process
+    // sweep and its own exit. Sweep once more only after it cannot relaunch one.
+    await killRunningDaemons()
+    await rm(disabledPath, { force: true })
+    try {
+      await execFileP('schtasks.exe', ['/Run', '/TN', taskName])
+    } catch (err) {
+      throw new Error(`scheduled task installed but could not be started; retry with --restart (${err instanceof Error ? err.message : String(err)})`)
+    }
+    console.log(`[computer] installed scheduled task '${taskName}' — start-at-login, auto-restart, auto-update. Logs: ${logPath}`)
+    console.log(`[computer] you can now close this terminal; the task is running in the background.`)
+    return
+  }
+
+  throw new Error(`--install-service is not supported on ${process.platform}`)
 }
 
 async function uninstallService(): Promise<void> {
@@ -2526,7 +3496,29 @@ async function uninstallService(): Promise<void> {
     console.log(`[computer] removed systemd --user service 'cumora'`)
     return
   }
-  throw new Error(`--uninstall-service supports macOS and Linux (not ${process.platform})`)
+  if (process.platform === 'win32') {
+    const taskName = windowsTaskName()
+    const disabledPath = windowsSupervisorDisabledPath()
+    await mkdir(CONFIG_DIR, { recursive: true })
+    await writeFile(disabledPath, '', 'utf8')
+    if (await isWindowsTaskInstalled(taskName)) {
+      await execFileP('schtasks.exe', ['/Delete', '/TN', taskName, '/F'])
+    }
+    await killRunningDaemons()
+    await stopWindowsWatchdog(taskName)
+    await killRunningDaemons()
+    if (await isWindowsTaskInstalled(taskName)) {
+      throw new Error(`scheduled task '${taskName}' still exists after deletion`)
+    }
+    await rm(windowsSupervisorPath(), { force: true })
+    await rm(windowsSupervisorLauncherPath(), { force: true })
+    // Keep this sentinel on every failed stop path so a surviving watchdog
+    // cannot revive a daemon after the command has reported an error.
+    await rm(disabledPath, { force: true })
+    console.log(`[computer] removed scheduled task '${taskName}'`)
+    return
+  }
+  throw new Error(`--uninstall-service is not supported on ${process.platform}`)
 }
 
 function darwinPlistPath(): string {
@@ -2537,9 +3529,10 @@ function linuxUnitPath(): string {
 }
 
 /** Is the background supervisor already installed on this machine? */
-function isServiceInstalled(): boolean {
+async function isServiceInstalled(): Promise<boolean> {
   if (process.platform === 'darwin') return existsSync(darwinPlistPath())
   if (process.platform === 'linux') return existsSync(linuxUnitPath())
+  if (process.platform === 'win32') return isWindowsTaskInstalled()
   return false
 }
 
@@ -2555,30 +3548,59 @@ async function reloadService(): Promise<void> {
   }
   if (process.platform === 'linux') {
     await execFileP('systemctl', ['--user', 'restart', 'cumora'])
+    return
+  }
+  if (process.platform === 'win32') {
+    const taskName = windowsTaskName()
+    const disabledPath = windowsSupervisorDisabledPath()
+    await mkdir(CONFIG_DIR, { recursive: true })
+    await writeFile(disabledPath, '', 'utf8')
+    await killRunningDaemons()
+    await stopWindowsWatchdog(taskName)
+    await killRunningDaemons()
+    await rm(disabledPath, { force: true })
+    await execFileP('schtasks.exe', ['/Run', '/TN', taskName])
   }
 }
 
 /** `--restart`: a friendly wrapper so users don't have to remember
  *  `launchctl kickstart …`. Restarts the installed service (which relaunches on
  *  cumora@latest, so it's also the "apply the update now" button). */
-async function restartService(): Promise<void> {
-  if (!isServiceInstalled()) {
+interface RestartServiceHooks {
+  platform?: NodeJS.Platform
+  isServiceInstalled?: () => Promise<boolean>
+  loadConfig?: () => Promise<DaemonConfig | null>
+  installService?: (serverUrl: string) => Promise<void>
+  reloadService?: () => Promise<void>
+}
+
+export async function restartService(hooks: RestartServiceHooks = {}): Promise<void> {
+  const platform = hooks.platform ?? process.platform
+  const serviceInstalled = hooks.isServiceInstalled ?? isServiceInstalled
+  if (!(await serviceInstalled())) {
     console.log('[computer] service not installed — run: npx cumora@latest agent computer --install-service')
     return
   }
-  if (process.platform === 'darwin') {
+  if (platform === 'win32') {
+    const cfg = await (hooks.loadConfig ?? loadConfig)()
+    if (!cfg) throw new Error('pair this computer first: cumora agent computer --pair <code>')
+    await (hooks.installService ?? installService)(cfg.serverUrl)
+    console.log('[computer] Windows service refreshed and restarted — its supervisor now launches cumora@latest')
+  } else if (platform === 'darwin') {
     const uid = process.getuid?.() ?? 0
     try {
       await execFileP('launchctl', ['kickstart', '-k', `gui/${uid}/${SERVICE_LABEL}`])
     } catch {
-      await reloadService() // not currently loaded → load it
+      await (hooks.reloadService ?? reloadService)() // not currently loaded → load it
     }
-  } else if (process.platform === 'linux') {
-    await execFileP('systemctl', ['--user', 'restart', 'cumora'])
+  } else if (platform === 'linux') {
+    await (hooks.reloadService ?? reloadService)()
   } else {
-    throw new Error(`--restart supports macOS and Linux (not ${process.platform})`)
+    throw new Error(`--restart is not supported on ${platform}`)
   }
-  console.log('[computer] service restarted — it relaunches on cumora@latest (also applies any pending update). Check: npx cumora@latest agent computer --status')
+  if (platform !== 'win32') {
+    console.log('[computer] service restarted — it relaunches on cumora@latest (also applies any pending update). Check: npx cumora@latest agent computer --status')
+  }
 }
 
 /** `--stop`: stop the background service NOW, without uninstalling it. The job is
@@ -2605,19 +3627,93 @@ export function isStoppableDaemonCommand(cmd: string): boolean {
   return /agent computer/.test(cmd) && !ONE_SHOT_FLAG_RE.test(cmd)
 }
 
-/** Kill any RUNNING daemon process — the supervised one (after the service is
+async function commandLineForPid(pid: number): Promise<string> {
+  if (process.platform === 'win32') {
+    const command = `(Get-CimInstance Win32_Process -Filter "ProcessId = ${pid}" -ErrorAction SilentlyContinue).CommandLine`
+    return (await execFileP('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', command])).stdout.trim()
+  }
+  return (await execFileP('ps', ['-p', String(pid), '-o', 'command='])).stdout.trim()
+}
+
+interface WindowsProcessInfo {
+  ProcessId: number
+  CommandLine: string
+  Name?: string
+}
+
+export function parseWindowsProcessList(output: string): WindowsProcessInfo[] {
+  if (!output.trim()) return []
+  const parsed = JSON.parse(output) as WindowsProcessInfo | WindowsProcessInfo[]
+  return (Array.isArray(parsed) ? parsed : [parsed]).filter((item) =>
+    Number.isInteger(item?.ProcessId) && item.ProcessId > 0 && typeof item.CommandLine === 'string')
+}
+
+async function windowsDaemonProcesses(): Promise<WindowsProcessInfo[]> {
+  const command = [
+    '$OutputEncoding = [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false)',
+    `@(Get-CimInstance Win32_Process -ErrorAction Stop | Where-Object { $_.CommandLine -match 'agent\\s+computer' } | Select-Object ProcessId, CommandLine) | ConvertTo-Json -Compress`,
+  ].join('; ')
+  const { stdout } = await execFileP('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', command])
+  return parseWindowsProcessList(stdout)
+}
+
+async function windowsSupervisorProcesses(): Promise<WindowsProcessInfo[]> {
+  const command = [
+    '$OutputEncoding = [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false)',
+    `@(Get-CimInstance Win32_Process -ErrorAction Stop | Where-Object { ($_.Name -ieq 'powershell.exe' -or $_.Name -ieq 'pwsh.exe') -and $_.CommandLine -match 'daemon-supervisor\\.ps1' } | Select-Object ProcessId, CommandLine, Name) | ConvertTo-Json -Compress`,
+  ].join('; ')
+  const { stdout } = await execFileP('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', command])
+  return parseWindowsProcessList(stdout).filter((item) => isWindowsSupervisorProcess(item))
+}
+
+export function isWindowsSupervisorProcess(
+  item: WindowsProcessInfo,
+  scriptPath = windowsSupervisorPath(),
+): boolean {
+  if (!item.Name || !['powershell.exe', 'pwsh.exe'].includes(item.Name.toLowerCase())) return false
+  const match = item.CommandLine.match(/(?:^|\s)-File\s+(?:"([^"]+)"|(\S+))(?:\s|$)/i)
+  const invokedScript = match?.[1] ?? match?.[2]
+  return invokedScript?.toLowerCase() === scriptPath.toLowerCase()
+}
+
+async function stopWindowsWatchdog(taskName: string): Promise<void> {
+  await execFileP('schtasks.exe', ['/End', '/TN', taskName]).catch(() => { /* deleted/already stopped */ })
+  const deadline = Date.now() + 2_000
+  let watchdogs = await windowsSupervisorProcesses()
+  while (watchdogs.length > 0 && Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, 100))
+    watchdogs = await windowsSupervisorProcesses()
+  }
+  for (const watchdog of watchdogs) {
+    await execFileP('taskkill.exe', ['/PID', String(watchdog.ProcessId), '/T', '/F']).catch(() => {})
+  }
+  const forceDeadline = Date.now() + 2_000
+  watchdogs = await windowsSupervisorProcesses()
+  while (watchdogs.length > 0 && Date.now() < forceDeadline) {
+    await new Promise((resolve) => setTimeout(resolve, 100))
+    watchdogs = await windowsSupervisorProcesses()
+  }
+  if (watchdogs.length > 0) {
+    throw new Error(`Windows watchdog process(es) still running: ${watchdogs.map((item) => item.ProcessId).join(', ')}`)
+  }
+}
+
+/** Stop any RUNNING daemon process — the supervised one (after the service is
  *  uninstalled), a foreground one, or a stray/orphaned one. Sources: the pid the
- *  daemon records in running.json, plus a `pgrep` sweep for "agent computer". We
+ *  daemon records in running.json, plus an OS process sweep for "agent computer". We
  *  verify each candidate's command line really is a long-running daemon (and is
- *  NOT this --stop command or another one-shot CLI) before killing — SIGTERM,
- *  then SIGKILL anything that ignores it. Best-effort. */
+ *  NOT this --stop command or another one-shot CLI) before stopping it. Windows
+ *  uses a per-PID request file for graceful shutdown, then taskkill /T as the
+ *  bounded fallback so engine descendants cannot be orphaned. */
 async function killRunningDaemons(): Promise<void> {
   const candidates = new Set<number>()
   try {
     const pid = (JSON.parse(await readFile(RUNNING_STATE_PATH, 'utf8')) as { pid?: number }).pid
     if (typeof pid === 'number' && pid > 0) candidates.add(pid)
   } catch { /* no pid file */ }
-  if (process.platform !== 'win32') {
+  if (process.platform === 'win32') {
+    for (const item of await windowsDaemonProcesses()) candidates.add(item.ProcessId)
+  } else {
     try {
       const { stdout } = await execFileP('pgrep', ['-f', 'agent computer'])
       for (const l of stdout.split('\n')) { const p = parseInt(l.trim(), 10); if (p > 0) candidates.add(p) }
@@ -2628,8 +3724,7 @@ async function killRunningDaemons(): Promise<void> {
   const victims: number[] = []
   for (const pid of candidates) {
     try {
-      const { stdout } = await execFileP('ps', ['-p', String(pid), '-o', 'command='])
-      const cmd = stdout.trim()
+      const cmd = await commandLineForPid(pid)
       // A genuine long-running daemon: "agent computer" with NO one-shot flag —
       // so we never kill a sibling one-shot CLI. (Ourselves and our parent are
       // already out of `candidates`.)
@@ -2638,11 +3733,49 @@ async function killRunningDaemons(): Promise<void> {
       }
     } catch { /* gone */ }
   }
-  for (const pid of victims) { try { process.kill(pid, 'SIGTERM') } catch { /* gone */ } }
+  if (process.platform === 'win32') {
+    if (victims.length > 0) await mkdir(CONFIG_DIR, { recursive: true })
+    for (const pid of victims) {
+      await writeFile(windowsShutdownRequestPath(pid), 'stop\n', 'utf8').catch(() => {})
+    }
+    const deadline = Date.now() + SHUTDOWN_GRACE_MS + 2_000
+    let survivors = victims
+    while (survivors.length > 0 && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 250))
+      const next: number[] = []
+      for (const pid of survivors) {
+        try {
+          if (isStoppableDaemonCommand(await commandLineForPid(pid))) next.push(pid)
+        } catch { /* exited */ }
+      }
+      survivors = next
+    }
+    for (const pid of survivors) {
+      await execFileP('taskkill.exe', ['/PID', String(pid), '/T', '/F']).catch(() => {})
+    }
+    for (const pid of victims) await rm(windowsShutdownRequestPath(pid), { force: true }).catch(() => {})
+    const forceDeadline = Date.now() + 2_000
+    let remaining = (await windowsDaemonProcesses()).filter((item) =>
+      item.ProcessId !== process.pid && item.ProcessId !== process.ppid &&
+      isStoppableDaemonCommand(item.CommandLine))
+    while (remaining.length > 0 && Date.now() < forceDeadline) {
+      await new Promise((resolve) => setTimeout(resolve, 100))
+      remaining = (await windowsDaemonProcesses()).filter((item) =>
+        item.ProcessId !== process.pid && item.ProcessId !== process.ppid &&
+        isStoppableDaemonCommand(item.CommandLine))
+    }
+    if (remaining.length > 0) {
+      throw new Error(`Windows daemon process(es) still running: ${remaining.map((item) => item.ProcessId).join(', ')}`)
+    }
+  } else {
+    for (const pid of victims) { try { process.kill(pid, 'SIGTERM') } catch { /* gone */ } }
+    if (victims.length > 0) {
+      await new Promise((r) => setTimeout(r, 1500))
+      for (const pid of victims) { try { process.kill(pid, 0); process.kill(pid, 'SIGKILL') } catch { /* already exited */ } }
+    }
+  }
   if (victims.length > 0) {
-    await new Promise((r) => setTimeout(r, 1500))
-    for (const pid of victims) { try { process.kill(pid, 0); process.kill(pid, 'SIGKILL') } catch { /* already exited */ } }
-    console.log(`[computer] killed ${victims.length} running daemon process(es)`)
+    console.log(`[computer] stopped ${victims.length} running daemon process(es)`)
   }
   await rm(RUNNING_STATE_PATH, { force: true }).catch(() => {})
 }
@@ -2651,12 +3784,16 @@ async function killRunningDaemons(): Promise<void> {
  *  can't relaunch it) AND kill any daemon process still running. After this the
  *  agents are fully offline until you re-pair / re-install. */
 async function stopService(): Promise<void> {
-  if (isServiceInstalled()) {
+  if (process.platform === 'win32') {
+    // Always clean up on Windows: a manually deleted task may still have left a
+    // watchdog process or script behind, and that watchdog can relaunch a daemon.
+    await uninstallService()
+  } else if (await isServiceInstalled()) {
     await uninstallService() // removes the plist/unit + unloads → kills the supervised process
   } else {
     console.log('[computer] no background service installed — killing any running daemon process directly.')
   }
-  await killRunningDaemons()
+  if (process.platform !== 'win32') await killRunningDaemons()
   console.log('[computer] stopped — service removed and daemon process(es) killed. Re-pair to start again: npx cumora@latest agent computer --pair <code>')
 }
 
@@ -2669,7 +3806,7 @@ async function printStatus(): Promise<void> {
   // so we report the service's running version separately, read from its log.
   console.log(`cli:     cumora ${CURRENT_VERSION} (this command)`)
   console.log(cfg ? `paired:  computer ${cfg.computerId} @ ${cfg.serverUrl}` : 'paired:  NO — run: npx cumora@latest agent computer --pair <code>')
-  if (!isServiceInstalled()) {
+  if (!(await isServiceInstalled())) {
     console.log('service: not installed — run: npx cumora@latest agent computer --install-service')
     return
   }
@@ -2689,6 +3826,16 @@ async function printStatus(): Promise<void> {
     const pid = await execFileP('systemctl', ['--user', 'show', 'cumora', '-p', 'MainPID', '--value']).then((r) => r.stdout.trim()).catch(() => '')
     livePid = pid && pid !== '0' ? Number(pid) : null
     console.log(`service: installed · ${active}${livePid ? ` (pid ${livePid})` : ''}`)
+  } else if (process.platform === 'win32') {
+    try {
+      const state = JSON.parse(await readFile(RUNNING_STATE_PATH, 'utf8')) as { pid?: number }
+      if (typeof state.pid === 'number' && isStoppableDaemonCommand(await commandLineForPid(state.pid))) {
+        livePid = state.pid
+      }
+    } catch { /* task is between restarts or has not started yet */ }
+    console.log(livePid
+      ? `service: installed · running (pid ${livePid}, Task Scheduler)`
+      : `service: installed · registered in Task Scheduler`)
   }
   const running = await resolveRunningVersion(livePid)
   if (running) {
@@ -2730,8 +3877,8 @@ async function resolveRunningVersion(livePid: number | null): Promise<string> {
   } catch { return '' }
 }
 
-/** `--logs`: follow the service's output. macOS tails the log file; Linux
- *  streams journald (systemd doesn't write a file). Runs until Ctrl+C. */
+/** `--logs`: follow the service's output. macOS/Windows tail the log file;
+ *  Linux streams journald (systemd doesn't write a file). Runs until Ctrl+C. */
 async function tailLogs(): Promise<void> {
   if (process.platform === 'linux') {
     await new Promise<void>((resolve) => {
@@ -2746,7 +3893,12 @@ async function tailLogs(): Promise<void> {
     return
   }
   await new Promise<void>((resolve) => {
-    const c = spawn('tail', ['-n', '100', '-f', logPath], { stdio: 'inherit' })
+    const c = process.platform === 'win32'
+      ? spawn('powershell.exe', [
+          '-NoProfile', '-NonInteractive', '-Command',
+          `Get-Content -LiteralPath ${quotePowerShell(logPath)} -Encoding UTF8 -Tail 100 -Wait`,
+        ], { stdio: 'inherit' })
+      : spawn('tail', ['-n', '100', '-f', logPath], { stdio: 'inherit' })
     c.on('close', () => resolve()); c.on('error', () => resolve())
   })
 }
@@ -2837,7 +3989,7 @@ export async function runComputerDaemon(argv: string[]): Promise<void> {
   // Re-paired on a machine already managed by the background service: reload
   // the service so it adopts the new config (e.g. moved to another company),
   // instead of starting a SECOND foreground daemon that races the service.
-  if (args.pair && isServiceInstalled()) {
+  if (args.pair && await isServiceInstalled()) {
     await reloadService()
     console.log(`[computer] re-paired — reloaded the background service with the new config. (No foreground daemon needed; you can close this terminal.)`)
     return

@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { api, getPairingServerOrigin, type AgentInput } from '@/api/client'
 import { isNativePlatform } from '@/lib/native'
 import { useParticipants } from '@/stores/participants'
@@ -9,6 +9,23 @@ import { Input } from '@/components/Input'
 import { TextArea } from '@/components/TextArea'
 import { Select } from '@/components/Select'
 import type { Participant, EngineId } from '@/types'
+import { useT } from '@/lib/i18n'
+import { engineLabel } from '@/lib/engines'
+
+const INHERIT_ENGINE = '__inherit__'
+
+/** Which engine-dropdown value to show for a saved agent.
+ *  Official production has no `engineInherit`: a stored engine that isn't
+ *  the computer default means the user pinned it. */
+function initialEngineChoice(agent: Participant | null, computer: { kind: string; availableEngines: EngineId[] } | undefined): string {
+  if (!agent || !computer || computer.kind === 'cloud') return INHERIT_ENGINE
+  const advertised = computer.availableEngines
+  const engine = agent.engine
+  if (!engine || engine === 'managed' || !advertised.includes(engine)) return INHERIT_ENGINE
+  if (agent.engineInherit === true) return INHERIT_ENGINE
+  if (agent.engineInherit === false) return engine
+  return engine === advertised[0] ? INHERIT_ENGINE : engine
+}
 
 const PALETTE = [
   '#FFB088', '#FFD9D2', '#FFB7AF', '#F4B740',
@@ -20,9 +37,12 @@ interface Props {
   /** if provided, edit mode; otherwise create mode */
   agent: Participant | null
   onClose: () => void
+  /** Called after a successful save, once the modal is already closed. */
+  onSaved?: () => void
 }
 
-export function AgentEditor({ agent, onClose }: Props) {
+export function AgentEditor({ agent, onClose, onSaved }: Props) {
+  const t = useT()
   const editing = agent !== null
   const [name, setName] = useState(agent?.name ?? '')
   const [role, setRole] = useState(agent?.role ?? '')
@@ -52,9 +72,17 @@ export function AgentEditor({ agent, onClose }: Props) {
   const firstByoa = computers.find((c) => c.kind !== 'cloud')
   // Default for a NEW agent: paid → Cumora Cloud; free → first paired computer.
   const [computerId, setComputerId] = useState(agent?.computerId ?? (isFreeTier ? firstByoa?.id : cloud?.id) ?? '')
-  const [engine, setEngine] = useState<EngineId>((agent?.engine as EngineId) ?? 'managed')
+  const [engineChoice, setEngineChoice] = useState(
+    initialEngineChoice(agent, agent?.computerId ? computersById[agent.computerId] : undefined),
+  )
+  const engineTouched = useRef(false)
   const selectedComputer = computerId ? computersById[computerId] : undefined
   const isByoa = !!selectedComputer && selectedComputer.kind !== 'cloud'
+  const selectedEngineId: EngineId = (
+    engineChoice !== INHERIT_ENGINE
+      ? engineChoice
+      : (selectedComputer?.availableEngines[0] ?? 'claude')
+  ) as EngineId
   const selectedComputerOffline = isByoa && selectedComputer.status !== 'online'
   const origin = getPairingServerOrigin()
   const repairCommand = repairCode
@@ -62,6 +90,12 @@ export function AgentEditor({ agent, onClose }: Props) {
     : ''
 
   useEffect(() => { void useComputers.getState().refresh() }, [])
+  useEffect(() => {
+    if (!agent || engineTouched.current) return
+    const host = agent.computerId ? computersById[agent.computerId] : undefined
+    if (!host) return
+    setEngineChoice(initialEngineChoice(agent, host))
+  }, [agent, computersById])
   useEffect(() => {
     setRepairCopied(false)
     setRepairErr(null)
@@ -85,17 +119,14 @@ export function AgentEditor({ agent, onClose }: Props) {
   // free → the first paired computer (never cloud).
   useEffect(() => {
     if (computerId) return
-    if (isFreeTier && firstByoa) { setComputerId(firstByoa.id); setEngine((firstByoa.availableEngines[0] as EngineId) ?? 'claude') }
-    else if (!isFreeTier && cloud) { setComputerId(cloud.id); setEngine('managed') }
+    if (isFreeTier && firstByoa) { setComputerId(firstByoa.id); setEngineChoice(INHERIT_ENGINE) }
+    else if (!isFreeTier && cloud) { setComputerId(cloud.id); setEngineChoice(INHERIT_ENGINE) }
   }, [cloud, firstByoa, computerId, isFreeTier])
 
   const changeComputer = (id: string): void => {
+    engineTouched.current = true
     setComputerId(id)
-    const c = computersById[id]
-    if (!c || c.kind === 'cloud') setEngine('managed')
-    else setEngine((agent?.engine as EngineId) && c.availableEngines.includes(agent!.engine as EngineId)
-      ? (agent!.engine as EngineId)
-      : (c.availableEngines[0] ?? 'claude'))
+    setEngineChoice(INHERIT_ENGINE)
   }
 
   // Esc to close
@@ -109,7 +140,15 @@ export function AgentEditor({ agent, onClose }: Props) {
     setErr(null)
     setBusy(true)
     try {
-      const payload: AgentInput = { name, role, systemPrompt, bio, avatarBg, model: model.trim() || null, fastModel: fastModel.trim() || null }
+      const target = computerId || cloud?.id
+      const current = agent?.computerId ?? cloud?.id
+      const targetComputer = target ? computersById[target] : undefined
+      const isByoaTarget = !!targetComputer && targetComputer.kind !== 'cloud'
+      const payload: AgentInput = {
+        name, role, systemPrompt, bio, avatarBg,
+        model: model.trim() || null,
+        fastModel: fastModel.trim() || null,
+      }
       let agentId = agent?.id
       if (editing) {
         // Only send avatarUrl on change so we don't clobber it on no-op edits.
@@ -125,17 +164,24 @@ export function AgentEditor({ agent, onClose }: Props) {
       // (Engine lives in the same assign call; gating only on the computer
       // would silently drop a Claude→Codex switch on the same machine.) Still
       // skipped on a plain style edit to avoid the owner/admin-gated call.
-      const target = computerId || cloud?.id
-      const current = agent?.computerId ?? cloud?.id
-      const targetComputer = target ? computersById[target] : undefined
-      const isByoaTarget = !!targetComputer && targetComputer.kind !== 'cloud'
-      const engineChanged = isByoaTarget && engine !== ((agent?.engine as EngineId) ?? null)
-      if (agentId && target && (target !== current || engineChanged)) {
-        await api.assignAgentComputer(agentId, target, isByoaTarget ? engine : undefined)
+      const inherit = engineChoice === INHERIT_ENGINE
+      const pinned = inherit ? undefined : (engineChoice as EngineId)
+      const savedChoice = initialEngineChoice(agent, targetComputer)
+      const inheritChanged = isByoaTarget && inherit !== (savedChoice === INHERIT_ENGINE)
+      const engineChanged = isByoaTarget && !inherit && pinned !== ((agent?.engine as EngineId) ?? null)
+      if (agentId && target && (target !== current || inheritChanged || engineChanged)) {
+        const out = await api.assignAgentComputer(agentId, target, isByoaTarget ? pinned : undefined, isByoaTarget ? inherit : false)
+        if (isByoaTarget && pinned && out.engine !== pinned) {
+          throw new Error(t('agent.enginePinRejected', { engine: engineLabel(pinned) }))
+        }
       }
-      await useParticipants.getState().load()
-      await useConversations.getState().reload()
       onClose()
+      if (onSaved) {
+        onSaved()
+      } else {
+        void useParticipants.getState().refresh()
+        void useConversations.getState().reload()
+      }
     } catch (e) {
       setErr(e instanceof Error ? e.message : String(e))
     } finally {
@@ -154,7 +200,7 @@ export function AgentEditor({ agent, onClose }: Props) {
       await api.updateAgent(agent.id, { name, role, systemPrompt, bio, avatarBg })
       const r = await api.generateAgentAvatar(agent.id)
       setAvatarUrl(r.url)
-      await useParticipants.getState().load()
+      await useParticipants.getState().refresh()
     } catch (e) {
       setAvatarErr(e instanceof Error ? e.message : String(e))
     } finally {
@@ -184,69 +230,70 @@ export function AgentEditor({ agent, onClose }: Props) {
           </div>
           <div className="flex-1">
             <h2 className="font-display font-medium text-[20px] tracking-tight">
-              {editing ? `Edit ${agent!.name}` : 'New agent'}
+              {editing ? t('agent.editAgent', { name: agent!.name }) : t('agent.newAgent')}
             </h2>
             <div className="text-[12.5px] text-ink-500 italic font-display">
-              {editing ? 'Tweak how this teammate behaves.' : 'Define a new teammate from scratch.'}
+              {editing ? t('agent.editSubtitle') : t('agent.newSubtitle')}
             </div>
           </div>
           <button
+            type="button"
             onClick={onClose}
             className="w-8 h-8 rounded-full grid place-items-center text-ink-500 hover:bg-sky2-50 hover:text-ink-900 transition"
-            aria-label="Close"
+            aria-label={t('common.close')}
           >×</button>
         </div>
 
         <div className="px-6 py-5 space-y-4 overflow-y-auto flex-1 min-h-0">
-          <Field label="Name" hint="What teammates call them. The handle (@-mention id) is derived from this automatically.">
+          <Field label={t('agent.nameLabel')} hint={t('agent.nameHint')}>
             <Input
               type="text"
               value={name}
               onChange={(e) => setName(e.target.value)}
-              placeholder="e.g. Saga"
+              placeholder={t('agent.namePh')}
             />
           </Field>
 
-          <Field label="Role" hint="One- or two-word title shown next to the name.">
+          <Field label={t('agent.roleLabel')} hint={t('agent.roleHint')}>
             <Input
               type="text"
               value={role}
               onChange={(e) => setRole(e.target.value)}
-              placeholder="e.g. Storyteller"
+              placeholder={t('agent.rolePh')}
             />
           </Field>
 
-          <Field label="Style (system prompt)" hint="The agent's voice, instincts, and quirks. Written in second person — the LLM reads this as 'you'.">
+          <Field label={t('agent.styleLabel')} hint={t('agent.styleHint')}>
             <TextArea
               value={systemPrompt}
               onChange={(e) => setSystemPrompt(e.target.value)}
               rows={5}
-              placeholder="You write narratives. You sense what the team forgets to say out loud. Direct, warm, never preachy."
+              placeholder={t('agent.stylePh')}
               className="font-display italic"
               style={{ minHeight: 110 }}
             />
           </Field>
 
-          <Field label="Bio" hint="Optional, shown on the agent card.">
+          <Field label={t('agent.bioLabel')} hint={t('agent.bioHint')}>
             <TextArea
               value={bio}
               onChange={(e) => setBio(e.target.value)}
               rows={2}
-              placeholder="A one-line description of what they're best at."
+              placeholder={t('agent.bioPh')}
             />
           </Field>
 
           <Field
-            label={isByoa ? 'Big-brain model (大脑)' : 'Model'}
+            label={isByoa ? t('agent.modelLabelByoa') : t('agent.modelLabel')}
             hint={isByoa
-              ? `Main reasoning model passed to the engine as --model. ${engine === 'codex' ? 'A model name (e.g. gpt-5.5, o3).' : engine === 'grok' ? 'A Grok model (e.g. grok-4.6).' : "A Claude alias or full name (e.g. opus, sonnet, claude-sonnet-4-6)."} Blank = engine default.`
-              : 'Optional — leave blank to use the system default. Any OpenAI model name works (e.g. gpt-5.5, gpt-5.5-pro, gpt-5.5-mini).'}
+              ? `${t('agent.modelHintByoaPrefix')} ${selectedEngineId === 'codex' ? t('agent.modelHintByoaCodex') : selectedEngineId === 'grok' ? t('agent.modelHintByoaGrok') : selectedEngineId === 'cursor' ? t('agent.modelHintByoaCursor') : selectedEngineId === 'opencode' ? t('agent.modelHintByoaOpenCode') : selectedEngineId === 'pi' ? t('agent.modelHintByoaPi') : t('agent.modelHintByoaClaude')} ${t('agent.modelHintByoaSuffix')}`
+              : t('agent.modelHintCloud')}
           >
             <Input
               type="text"
               value={model}
               onChange={(e) => setModel(e.target.value)}
-              placeholder="(default)"
+              placeholder={t('agent.defaultPh')}
               className="font-mono"
               spellCheck={false}
             />
@@ -254,18 +301,24 @@ export function AgentEditor({ agent, onClose }: Props) {
 
           {isByoa && (
             <Field
-              label="Small-brain model (小脑)"
-              hint={engine === 'codex'
-                ? 'Cheaper model for light auxiliary tasks (e.g. gpt-5.4-mini). Blank = same as big-brain.'
-                : engine === 'grok'
-                  ? 'Cheaper/faster Grok model for light auxiliary tasks (e.g. grok-4.5). Blank = engine default.'
-                  : "Cheaper/faster model for light auxiliary tasks — maps to Claude's ANTHROPIC_SMALL_FAST_MODEL. Blank = engine default."}
+              label={t('agent.fastLabelByoa')}
+              hint={selectedEngineId === 'codex'
+                ? t('agent.fastHintByoaCodex')
+                : selectedEngineId === 'grok'
+                  ? t('agent.fastHintByoaGrok')
+                  : selectedEngineId === 'cursor'
+                    ? t('agent.fastHintByoaCursor')
+                    : selectedEngineId === 'opencode'
+                      ? t('agent.fastHintByoaOpenCode')
+                      : selectedEngineId === 'pi'
+                        ? t('agent.fastHintByoaPi')
+                        : t('agent.fastHintByoaClaude')}
             >
               <Input
                 type="text"
                 value={fastModel}
                 onChange={(e) => setFastModel(e.target.value)}
-                placeholder="(default)"
+                placeholder={t('agent.defaultPh')}
                 className="font-mono"
                 spellCheck={false}
               />
@@ -273,11 +326,11 @@ export function AgentEditor({ agent, onClose }: Props) {
           )}
 
           <Field
-            label="Runs on"
-            hint="Which computer executes this agent. Cumora Cloud is managed; a computer you've paired runs it on your local Claude Code, Codex, or Grok Build."
+            label={t('agent.runsOnLabel')}
+            hint={t('agent.runsOnHint')}
           >
             <Select
-              ariaLabel="Runs on"
+              ariaLabel={t('agent.runsOnLabel')}
               value={computerId}
               onValueChange={changeComputer}
               options={[
@@ -291,24 +344,31 @@ export function AgentEditor({ agent, onClose }: Props) {
                   .map((c) => ({
                     value: c.id,
                     label: `${c.kind === 'cloud' ? '☁' : c.kind === 'vps' ? '🖥' : '💻'} ${c.name}`
-                      + (c.kind !== 'cloud' && c.status !== 'online' ? ' (offline)' : ''),
+                      + (c.kind !== 'cloud' && c.status !== 'online' ? ` ${t('agent.offlineSuffix')}` : ''),
                   })),
                 ...(isFreeTier && !isNativePlatform()
-                  ? [{ value: '__cloud_pro__', label: '☁ Cumora Cloud — upgrade to Pro', disabled: true }]
+                  ? [{ value: '__cloud_pro__', label: t('agent.upgradeToPro'), disabled: true }]
                   : []),
               ]}
             />
             {selectedComputer && selectedComputer.kind !== 'cloud' && (
               <div className="mt-2">
                 <Select
-                  ariaLabel="Engine"
-                  value={engine}
-                  onValueChange={(v) => setEngine(v as EngineId)}
-                  options={(selectedComputer.availableEngines.length
-                    ? selectedComputer.availableEngines
-                    : (['claude'] as EngineId[])
-                  ).map((en) => ({ value: en, label: en === 'claude' ? 'Claude Code' : en === 'codex' ? 'Codex' : en === 'grok' ? 'Grok Build' : en }))}
+                  ariaLabel={t('agent.engineLabel')}
+                  value={engineChoice}
+                  onValueChange={(value) => { engineTouched.current = true; setEngineChoice(value) }}
+                  options={(() => {
+                    const advertised = selectedComputer.availableEngines.length
+                      ? selectedComputer.availableEngines
+                      : (['claude'] as EngineId[])
+                    const defaultId = advertised[0]
+                    return [
+                      { value: INHERIT_ENGINE, label: t('agent.engineInherit', { engine: engineLabel(defaultId) }) },
+                      ...advertised.map((en) => ({ value: en, label: engineLabel(en) })),
+                    ]
+                  })()}
                 />
+                <div className="mt-1.5 text-[11.5px] text-ink-400">{t('agent.engineHint')}</div>
               </div>
             )}
             {selectedComputerOffline && (
@@ -317,7 +377,7 @@ export function AgentEditor({ agent, onClose }: Props) {
                 style={{ background: 'var(--sky-50)', border: '1px solid var(--sky-100)' }}
               >
                 <div className="text-[12px] font-semibold text-ink-900 mb-1">
-                  {selectedComputer?.name} is offline. Run this on that computer:
+                  {t('agent.computerOfflineMsg', { name: selectedComputer?.name ?? '' })}
                 </div>
                 {repairErr ? (
                   <div className="text-[11.5px] text-coral-deep bg-coral-soft rounded-[8px] p-2">{repairErr}</div>
@@ -332,17 +392,17 @@ export function AgentEditor({ agent, onClose }: Props) {
                       className="mt-2 inline-flex items-center justify-center min-w-[108px] text-[11.5px] font-semibold px-3 py-1.5 rounded-[9px] text-white transition-colors duration-200"
                       style={{ background: repairCopied ? '#3BB273' : 'var(--skype)' }}
                     >
-                      {repairCopied ? '✓ Copied!' : 'Copy command'}
+                      {repairCopied ? t('agent.copied') : t('agent.copyCommand')}
                     </button>
                   </>
                 ) : (
-                  <div className="text-[11.5px] text-ink-400">Generating reconnect command…</div>
+                  <div className="text-[11.5px] text-ink-400">{t('agent.generatingReconnect')}</div>
                 )}
               </div>
             )}
           </Field>
 
-          <Field label="Avatar color" hint="Used as a fallback when no AI portrait is generated.">
+          <Field label={t('agent.avatarColorLabel')} hint={t('agent.avatarColorHint')}>
             <div className="flex flex-wrap gap-2">
               {PALETTE.map((c) => (
                 <button
@@ -363,10 +423,8 @@ export function AgentEditor({ agent, onClose }: Props) {
           </Field>
 
           <Field
-            label="AI-generated portrait"
-            hint={editing
-              ? 'Generates an editorial portrait fitting this agent\'s name, role, and style. Save your edits first if you tweaked the style.'
-              : 'Available after the agent is created. Save first, then re-open to generate.'}
+            label={t('agent.aiPortraitLabel')}
+            hint={editing ? t('agent.aiPortraitHintEdit') : t('agent.aiPortraitHintNew')}
           >
             <div className="flex items-center gap-4">
               {/* Avatar preview with breathing/sparkle animation while generating */}
@@ -449,13 +507,13 @@ export function AgentEditor({ agent, onClose }: Props) {
                     <path d="M12 2l2 5 5 2-5 2-2 5-2-5-5-2 5-2z"/><path d="M19 14l1 2 2 1-2 1-1 2-1-2-2-1 2-1z"/>
                   </svg>
                   {generatingAvatar
-                    ? <span>Painting<span className="ae-dots" /></span>
-                    : (avatarUrl ? 'Regenerate' : 'Generate with AI')}
+                    ? <span>{t('agent.painting')}<span className="ae-dots" /></span>
+                    : (avatarUrl ? t('agent.regenerate') : t('agent.generateAi'))}
                 </button>
 
                 {generatingAvatar && (
                   <div className="text-[11.5px] text-whisper-deep font-display italic leading-[1.5]">
-                    Composing {name || 'your agent'}'s portrait — usually 15–30s. You can keep editing other fields.
+                    {t('agent.composingPortrait', { name: name || t('agent.composingPortraitFallback') })}
                   </div>
                 )}
 
@@ -464,7 +522,7 @@ export function AgentEditor({ agent, onClose }: Props) {
                     type="button"
                     onClick={() => setAvatarUrl(null)}
                     className="self-start text-[11.5px] text-ink-500 hover:text-coral-deep transition"
-                  >clear portrait (use color block instead)</button>
+                  >{t('agent.clearPortrait')}</button>
                 )}
 
                 {avatarErr && (
@@ -485,12 +543,14 @@ export function AgentEditor({ agent, onClose }: Props) {
 
         <div className="px-6 py-4 border-t border-ink-100 flex items-center gap-2 bg-paper shrink-0">
           <button
+            type="button"
             onClick={onClose}
             className="px-4 py-2 rounded-[9px] text-[12.5px] font-semibold text-ink-700 bg-cloud hover:bg-sky2-50 transition"
             style={{ border: '1px solid var(--ink-100)' }}
-          >Cancel</button>
+          >{t('agent.cancelBtn')}</button>
           <div className="flex-1" />
           <button
+            type="button"
             onClick={submit}
             disabled={busy || !name.trim() || !systemPrompt.trim()}
             className="px-5 py-2 rounded-[9px] text-[12.5px] font-semibold text-white transition disabled:opacity-50"
@@ -499,7 +559,7 @@ export function AgentEditor({ agent, onClose }: Props) {
               boxShadow: '0 4px 12px -3px rgba(0, 168, 240, 0.5)',
             }}
           >
-            {busy ? 'Saving…' : (editing ? 'Save changes' : 'Create agent')}
+            {busy ? t('agent.saving') : (editing ? t('agent.saveChanges') : t('agent.createAgent'))}
           </button>
         </div>
       </div>
